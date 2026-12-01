@@ -17,9 +17,9 @@
 
 use core::fmt;
 
-use ark_ff::PrimeField;
+use crate::curve::ScalarField;
+use crate::wipe::Secret;
 use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
-use zeroize::Zeroizing;
 
 /// The rate `R` of SHAKE128 in bytes (§9.1).
 pub const RATE: usize = 168;
@@ -93,8 +93,8 @@ pub fn derive_session_id(tag: &[u8]) -> [u8; 32] {
 /// `N_s` of the prime field `F`: the least number of bytes with `256^{N_s} ≥ p`, which is
 /// `⌈bits(p)/8⌉` for a prime `p` (32 for the scalar field of BLS12-381).
 #[must_use]
-pub fn ns<F: PrimeField>() -> usize {
-    F::MODULUS_BIT_SIZE.div_ceil(8) as usize
+pub fn ns<F: ScalarField>() -> usize {
+    (F::NUM_BITS as usize).div_ceil(8)
 }
 
 /// `DecodeField(buf, p, 1)` of Appendix A.1.3, for the prime field `F`: `LE2IP(buf) mod p`.
@@ -103,25 +103,24 @@ pub fn ns<F: PrimeField>() -> usize {
 /// The 16 extra bytes bound the statistical distance of the output from uniform on a uniform
 /// `buf` by `2^-128` (Appendix A.1.2).
 #[must_use]
-pub fn decode_field<F: PrimeField>(buf: &[u8]) -> Option<F> {
-    // `from_le_bytes_mod_order` reads the bytes as a little-endian integer and reduces it modulo
-    // `p` (Horner's rule from the most significant byte). `tests/ietf_vectors.rs` compares it with
-    // a plain big-integer reduction.
-    (buf.len() == ns::<F>() + 16).then(|| F::from_le_bytes_mod_order(buf))
+pub fn decode_field<F: ScalarField>(buf: &[u8]) -> Option<F> {
+    // `reduce_le` reads the bytes as a little-endian integer and reduces it modulo `p`.
+    // `tests/ietf_vectors.rs` compares it with a plain big-integer reduction.
+    (buf.len() == ns::<F>() + 16).then(|| F::reduce_le(buf))
 }
 
 /// `DecodeField(sponge.Squeeze(N_s + 16), p, 1)`: one element of `F` from the sponge, as
 /// `DeriveChallenge` of the Sigma draft (§5.2) and the seeded generator of its test vectors
 /// (Appendix A.1) draw it.
-pub fn squeeze_scalar<F: PrimeField>(sponge: &mut DuplexSponge) -> F {
-    let mut buf = Zeroizing::new(vec![0u8; ns::<F>() + 16]);
+pub fn squeeze_scalar<F: ScalarField>(sponge: &mut DuplexSponge) -> F {
+    let mut buf = Secret::new(vec![0u8; ns::<F>() + 16]);
     sponge.squeeze(&mut buf);
-    F::from_le_bytes_mod_order(&buf)
+    F::reduce_le(&buf)
 }
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::Fr;
+    use crate::curve::Scalar as Fr;
 
     use super::*;
 

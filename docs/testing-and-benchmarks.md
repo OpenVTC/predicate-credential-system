@@ -32,8 +32,8 @@ was dropped (`Σ-EQ`, predicate labels and policies, the self-exclusion tag, the
 path) and why.
 
 * **`tests/pcreds_correctness.rs`**: correctness through the public API for the four pairs and,
-  for genericity, over BN254 (with the INSECURE test oracle `hash::testing` behind every
-  hash-to-group oracle), with a map from the lines of the protocol box to the tests, and
+  for genericity, with the INSECURE test oracle `hash::testing` behind every hash-to-group
+  oracle, with a map from the lines of the protocol box to the tests, and
   negatives that each hinge on one check: received public parameters, objects of another
   deployment, helper restarts and the issuance record, root admission, any number of
   attestations and the optional limit on them,
@@ -86,8 +86,8 @@ path) and why.
   and the IETF hashing of `pcreds::pairing::ietf` (RFC 9380 test vectors, fixtures of the BBS
   drafts as vendored by `affinidi-bbs` 0.3.3).
 * **`tests/sigma_protocol.rs`**: the sigma layer on relations over `G_1`, `G_2`, `G_T` and
-  mixtures of them, over BLS12-381 and BN254: completeness, simulated transcripts, special
-  soundness with shared variables, and the Fiat–Shamir transform.
+  mixtures of them, over BLS12-381: completeness, simulated transcripts, special soundness with
+  shared variables, and the Fiat–Shamir transform.
 * **`tests/ietf_vectors.rs`**: the test vectors of the IETF CFRG drafts that the Fiat–Shamir
   transform follows (`kat/ietf/`, with the hashes of the draft texts): the 23 vectors of
   `draft-irtf-cfrg-fiat-shamir-04` for SHAKE128 and the suite-independent codecs (the duplex
@@ -104,8 +104,8 @@ path) and why.
 
 `cargo test` compiles it through the dev self-dependency. The suites drive `LatticeProtocol`
 (`Protocol<LatticeBackend>`) through the public API; a cheating prover uses the backend's public
-associated functions. A Jali proof takes seconds and up to about 0.7 GB, so every test that makes
-one runs in release builds only (`#[ignore]` or
+associated functions. A Jali proof takes up to about a second and 0.25 GB in a release build, and
+the suites make many of them, so every test that makes one runs in release builds only (`#[ignore]` or
 `#[cfg_attr(debug_assertions, ignore)]`, with the command in the reason).
 
 * Unit tests of the foundations (`lattice`: constants against `ntru-trapdoor` and
@@ -201,6 +201,42 @@ modules took 37 s (53 tests). The same suites took 62 minutes and peaked at 2.0 
 components of `x_0` (the statistical variant, earlier the same day), and 16 minutes in Stage 1
 (`ℓ_r = 2`, no lower bound on `‖s‖²`).
 
+### The UOV instantiation (feature `uov`)
+
+`cargo test` compiles it through the dev self-dependency, which enables `uov`. The suites drive `UovProtocol<V>` (`Protocol<UovBackend<V>>`) through the public API, and a cheating
+prover uses `voleith::proof::prove_unchecked`. A proof takes milliseconds in the optimized test
+profile, so no UOV test is ignored.
+
+* Unit tests of `kiprf::hash` (the tag is SHAKE256 of the label, the key and the point, byte for
+  byte, and keys and points change it), of `pcreds::uov::base` (the byte layout of every hash
+  input and their distinct lengths, the issuance flow with the sizes of its objects, credentials
+  bound to the key, the tape and the helper's key), of `pcreds::uov::relations` (the honest
+  witnesses of the four relations satisfy them under both layouts, false statements are refused
+  by the honest prover and their forged proofs rejected, proofs verify and are bound to their
+  context) and of `pcreds::uov` (the proof lengths of the four variants against the layout of
+  the witnesses, parameters bound to their variant).
+* `tests/uov_protocol.rs`: the flow at `k = 5` in `Small`, `Fast` and `FastDegree2` with the
+  sizes of `tab:sizes`, the refusals listed in its header, and garbage refused by every decoder.
+* `tests/pcreds_correctness.rs`, module `uov`: the generic tests of the protocol (root
+  admission, self-attestation, a delayed reply, helper restarts, a failing store, a shared store
+  and a lost race) at the UOV backend.
+* `tests/ct_valgrind.rs` (no test harness): the constant-time check under Valgrind's Memcheck,
+  with every secret undefined (`docs/constant-time.md`, "The UOV instantiation under Valgrind"),
+  of the protocol in each of the four variants (`CT_VALGRIND_VARIANTS=fast,small` selects some)
+  and of four refusals. `cargo test` runs it natively, where it checks nothing. On x86-64 Linux:
+  `cargo test --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run`,
+  then `valgrind --error-exitcode=1 --track-origins=yes` on the binary that cargo names (about
+  6 minutes on one core of an AMD EPYC, the CI job `ct-valgrind`). It requires the feature
+  `constant-time` (off by default), which the command enables.
+* The crates of the UOV instantiation have their own suites in their repositories: the 900
+  known-answer vectors of the UOV reference for quadric-uov (votura-io/quadric), and for voleith
+  (votura-io/voleith) the vectors of faest-rs, proofs at several degrees with a cheating prover,
+  and the gadgets against RustCrypto's SHAKE256, each with a check under Valgrind's Memcheck.
+* `tools/uov/`: two Sage models of the `Σ-UOV` box at uov-Ip, with fixed seeds.
+  `uov_check.sage` checks key generation, `BlindIssue`, `Verify` and the identities behind them
+  (`P` vanishes on the oil space, `p_i(v̄ + Ōw) = y_i + vᵀ S_i w`), and `uov_box_check.sage` the
+  box as the paper writes it (`sage tools/uov/uov_check.sage`, a few seconds each).
+
 ## Running the tests
 
 ```text
@@ -209,29 +245,41 @@ cargo test --test pcreds                     # one suite
 cargo test --doc --all-features              # the documentation tests (README.md and
                                              # docs/operating-a-helper.md included)
 cargo test --release --features lattice --test lattice_protocol   # the lattice flow at k = 1, release only
+cargo test --no-default-features --features uov,test-utils --test uov_protocol   # the same in the PCS
 ```
 
-The crate's dev-dependency on itself enables `test-utils`, `serde`, `jali` and `lattice`, so a
-plain `cargo test` compiles every suite, and the test profile is optimised (`opt-level = 3`): the
+The crate's dev-dependency on itself enables `test-utils`, `serde`, `jali`, `lattice` and `uov`,
+so a plain `cargo test` compiles every suite, and the test profile is optimised (`opt-level = 3`): the
 tests are dominated by pairings and scalar multiplications. The heavy lattice tests are
 `#[ignore]`d and run as described above.
 
-The checks a change has to pass, as in `.github/workflows/pcs.yml` (Ubuntu, Rust 1.95.0 and
-stable):
+The checks a change has to pass, as in `.github/workflows/ci.yml` (Ubuntu, stable, and Rust
+1.95.0 for the minimum supported version):
 
 ```text
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings   # the extractable build
-cargo clippy --locked --all-targets --features serde,jali,lattice-plain,parallel,test-utils -- -D warnings
-cargo test --locked
-cargo test --locked --features lattice-plain
-RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --features serde,jali,lattice
-RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --features serde,jali,lattice-plain
-cargo test --locked --release --features lattice --test lattice_protocol quick_end_to_end_k1   # the job `lattice`
-cargo test --locked --release --features lattice --lib proofs_are_in_the_mode_of_the_build
-cargo test --locked --release --features lattice-plain --test lattice_protocol quick_end_to_end_k1
-cargo test --locked --release --features lattice-plain --lib proofs_are_in_the_mode_of_the_build
+cargo clippy -p predicate-credential-system --all-targets --all-features -- -D warnings
+cargo clippy -p predicate-credential-system --all-targets --features serde,jali,lattice-plain,parallel,test-utils -- -D warnings
+cargo clippy -p predicate-credential-system --all-targets --no-default-features --features serde,jali,lattice,uov,test-utils -- -D warnings
+cargo test -p predicate-credential-system --all-features --all-targets
+cargo test -p predicate-credential-system --features lattice-plain
+cargo test -p predicate-credential-system --no-default-features --features serde,test-utils --lib
+cargo test -p predicate-credential-system --no-default-features --features lattice,test-utils --lib lattice
+cargo test -p predicate-credential-system --no-default-features --features uov,test-utils --lib uov
+cargo test -p predicate-credential-system --no-default-features --features uov,test-utils --test uov_protocol
+cargo test -p predicate-credential-system --features parallel --lib lattice
+cargo build -p predicate-credential-system --no-default-features
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p predicate-credential-system --features serde,jali,lattice,uov
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p predicate-credential-system --features serde,jali,lattice-plain
+cargo package -p predicate-credential-system --locked
+cargo test -p predicate-credential-system --locked --release --features lattice --test lattice_protocol quick_end_to_end_k1   # the job `lattice`
+cargo test -p predicate-credential-system --locked --release --features lattice --lib proofs_are_in_the_mode_of_the_build
+cargo test -p predicate-credential-system --locked --release --features lattice-plain --test lattice_protocol quick_end_to_end_k1
+cargo test -p predicate-credential-system --locked --release --features lattice-plain --lib proofs_are_in_the_mode_of_the_build
 ```
+
+The jobs `ct-valgrind` and `ct-valgrind-lattice` run `tests/ct_valgrind.rs` under Valgrind (the
+section above).
 
 ## Benchmarks
 
@@ -241,6 +289,7 @@ cargo bench --bench pcreds -- 'pcreds/bbs-dy'    # one pair (the filter is a reg
 cargo bench --bench kiprf                        # Tag_DDH, Tag_DY
 cargo bench --bench kiprf -- tag-dy              # one tag
 cargo bench --bench lattice --features lattice   # Σ-vSIS, Tag_LWR, Π_PCreds at the lattice backend
+cargo bench --bench uov --features uov           # Σ-UOV, Π_PCreds at the UOV backend (four variants)
 ```
 
 The benchmarks use criterion with seeded inputs, so every run measures the same values, and each
@@ -280,6 +329,15 @@ first prints the SIZES of the objects it handles.
   `unblind`, `prove` and `verify` (`π_prove`)). The protocol's group takes 10 samples of one
   iteration and runs under `cargo bench` only; it first prints the sizes of the objects at
   `k = 5`.
+* **`benches/uov.rs`** (feature `uov`): the algorithms of `Σ-UOV` (`uov-sigma`, seed
+  `0x7375_0001`: `keygen`, `prepare_issue`, `blind_issue`, `verify`, `unblind`, and the decoding
+  of `hvk` and of the signing key, which expand them) and `Π_PCreds` at the UOV backend with one
+  helper key per variant (`uov-pcreds/small`, `fast`, `small-deg2`, `fast-deg2`, seeds
+  `0x756f_7301` to `0x756f_7304`: `attest`, `check_attestation`, `request_credential` at
+  `k = 5`, `unblind`, `evaluate_request` at `k = 5`, `prove`, `verify`, `request_attestation`
+  and `receive_attestation_request`). Each protocol group takes 20 samples and first prints the
+  sizes of the objects at `k = 5`. The module documentation maps every function to its column
+  of the paper's tables.
 
 ## Reproducibility
 
@@ -292,13 +350,13 @@ first prints the SIZES of the objects it handles.
 * **Toolchain.** The minimum supported Rust is 1.95.0 (`rust-version`, edition 2024); CI runs
   1.95.0 and stable. Record `rustc --version` with every measurement.
 * **Dependencies.** `Cargo.lock` is committed and CI builds with `--locked`. Jali and
-  `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.3.0`,
-  `ntru-trapdoor` `=0.1.1`), and
+  `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.4.1`,
+  `ntru-trapdoor` `=0.2.1`), and
   `lattice::JALI_VERSION` repeats Jali's version (a unit test keeps the two equal; it enters the
   digest of the lattice `pp`).
-  `affinidi-bbs` is pinned to `=0.3.3`, `sha2` must stay 0.10 (`ark-ff`'s field hasher is tied to
-  `digest` 0.10) and `rand` 0.8 (`ark_std::rand` re-exports it).
-* **Timings** depend on the machine, the compiler, the features (`parallel`, `asm`) and the load:
+  `affinidi-bbs` is pinned to `=0.3.3`, `bls12_381_plus` to `=0.10.0`, and `rand` stays 0.8 (the
+  crate's generators implement the rand_core 0.6 traits).
+* **Timings** depend on the machine, the compiler, the features (`parallel`) and the load:
   record them with `rustc --version`, the commit and the features, pin the benchmark to one core
   for single-thread numbers (on Linux `taskset -c N`), and set `RAYON_NUM_THREADS` when
   `parallel` is on. The paper reports (§6, Table "Running time") measurements of this
@@ -487,3 +545,221 @@ the retired instructions for the four base and tag pairs (PS and BBS with `Tag_D
 an equation, so the image of the issuance proof is `(C, 1), (h_0, −1)`, and the verifier scales
 both elements by the challenge, one more scalar multiplication in `G_1` than before. The message
 sizes are unchanged.
+
+### Version 0.1.1 (Jali 0.3.4)
+
+Measured on 2026-11-25 on the same Apple M4, macOS 27.2.1, rustc 1.100.0, at commit `319469a`
+(version 0.1.1), in the default, extractable build unless noted. The one-thread benchmark ran on
+battery power with Low Power Mode off, where a control (`field/mul/1024` and
+`vole/commit/faest-v2-128f` of the proof system of the UOV instantiation, then in its own
+workspace) ran within 2.2 % of its time on AC power at both ends of the run. The sizes and the run
+with `parallel` ran on AC power. Load average 1.8 to 7.5. One run each:
+
+```text
+cargo bench --locked --features lattice --bench lattice -- --save-baseline v0.1.1                 # one thread, 221 s
+cargo bench --locked --features lattice,parallel --bench lattice -- lattice-pcreds --save-baseline v0.1.1-parallel
+cargo test --locked --release --features lattice --test lattice_sizes -- --include-ignored --nocapture   # and lattice-plain
+```
+
+**Sizes**, exact (since Jali 0.2.0 every proof of a parameter set has one length,
+`lattice::sets`):
+
+| object | plain build | extractable build |
+|---|---|---|
+| attestation request `id_Q ‖ π_id` | 29,452 | 170,316 |
+| `att` = `t ‖ π_att` | 90,508 | 504,620 |
+| `π` at `k = 5` (five attestations, `Ĉ`, `π_iss`) | 501,256 | 2,851,768 |
+| credential request at `k = 5` on the wire | 501,596 | 2,852,108 |
+| reply with `σ̂ = (s, x_1)` | 5377 | 5377 |
+| membership proof `π_prove` | 84,860 | 471,404 |
+
+**Peak resident memory** (`/usr/bin/time -l` on the test and benchmark executables): the test of
+the sizes, which makes and checks every kind of proof once, 0.18 GB in the plain build and
+0.24 GB in the extractable one, and the benchmark process with `parallel` 0.92 GB.
+
+**Running time**, criterion's means (10 samples of one iteration for `lattice-pcreds`, the
+95 % interval where it is wider than ±5 %):
+
+| function | one thread | `parallel`, ten cores |
+|---|---|---|
+| `attest` | 589 ms (±11 %) | 323 ms (±6 %) |
+| `check_attestation` | 242 ms | 213 ms |
+| `request_credential` at `k = 1`, 3, 5 | 237 ms (±33 %), 326 ms (±40 %), 256 ms (±14 %) | 161 ms (±19 %), 165 ms (±13 %), 165 ms (±16 %) |
+| `evaluate_request/k=5` | 1.29 s | 385 ms |
+| `prove` | 434 ms (±16 %) | 260 ms (±10 %) |
+| `verify` | 186 ms | 161 ms |
+| `request_attestation` (`π_id`) | 183 ms (±43 %) | 96 ms (±10 %) |
+| `receive_attestation_request` | 49.0 ms | 46.6 ms |
+| `respond` | 255 µs | 277 µs |
+| `unblind` | 101 µs | 102 µs |
+| `register` | 611 µs | 616 µs |
+| `setup` | 356 µs | 358 µs |
+
+`lattice-vsis` (one thread): `setup` 52 µs, `keygen` 5.72 ms, `prepare_issue` 48 µs,
+`blind_issue` 212 µs, `verify` 98 µs, `unblind` 101 µs, the decoding of the signing key 206 µs.
+`lattice-lwr`: `x_0` and `x_Q` 600 µs each, `TagEval` 9.2 µs, `TagKeyGen` 0.96 µs.
+
+Against the paper's lattice row (`tab:comparison`), with identical sizes, the checks take 2.7 to
+2.8 times less time, the provers 2.0 to 2.7 times less, `BlindIssue` 1.2 times and `Unblind`
+1.4 times. The repository does not hold the run behind that row.
+
+## Measurements of the UOV instantiation
+
+Measured on 2026-11-24 (local time, from 23:45) on the Apple M4 of the lattice measurements (4
+performance and 6 efficiency cores, 16 GiB), macOS 27.2.1, rustc 1.100.0, on AC power, with the
+working tree on commit `ec41fe6` and the path dependencies in `../pcs-uov` (both uncommitted),
+at a load average of 3.8 to 4.8. One run, saved under criterion's baseline `final`:
+
+```text
+cargo bench --locked --bench uov --features uov -- --save-baseline final
+```
+
+The figures are criterion's point estimates of the mean, 100 samples for `uov-sigma` and 20 for
+each protocol group, every 95 % interval within ±2.3 % except where marked.
+
+**Sizes at `k = 5`**, in bytes, exact (every proof of a kind has one length):
+
+| object | `Small` | `Fast` | `SmallDegree2` | `FastDegree2` |
+|---|---|---|---|---|
+| attestation request `id ‖ π_id` | 14,058 | 19,796 | 53,394 | 77,012 |
+| `att` = `t ‖ π_att` | 33,671 | 48,324 | 156,607 | 227,140 |
+| `π` at `k = 5` (five attestations, `Ĉ`, `π_iss`) | 191,373 | 274,456 | 887,189 | 1,286,552 |
+| credential request at `k = 5` on the wire | 191,425 | 274,508 | 887,241 | 1,286,604 |
+| membership proof `π_prove` | 24,823 | 35,476 | 105,959 | 153,492 |
+
+The same in every variant: `hvk` 46,591 bytes, the helper's stored key 46,655, a stored user
+128, an identifier 48, a reply `σ̂` 135 and a credential 151.
+
+**Running time**, the functions of `benches/uov.rs` (the paper's columns in its documentation):
+
+| function | `Small` | `Fast` | `SmallDegree2` | `FastDegree2` |
+|---|---|---|---|---|
+| `attest` | 21.9 ms | 11.0 ms | 47.3 ms (±9.5 %) | 11.9 ms |
+| `check_attestation` | 12.7 ms | 3.35 ms | 41.9 ms | 10.4 ms |
+| `request_credential/k=5` | 16.0 ms | 7.69 ms | 31.8 ms | 9.86 ms |
+| `unblind` | 9.49 µs | 9.50 µs | 9.50 µs | 9.33 µs |
+| `evaluate_request/k=5` | 73.8 ms | 19.2 ms | 252 ms (±5.1 %) | 60.0 ms |
+| `prove` | 17.0 ms | 7.98 ms (±5.4 %) | 33.1 ms (±7.6 %) | 8.36 ms |
+| `verify` | 10.7 ms | 2.54 ms | 29.3 ms | 7.10 ms |
+| `request_attestation` | 11.3 ms | 4.17 ms | 17.9 ms | 4.25 ms |
+| `receive_attestation_request` | 7.73 ms | 1.53 ms | 16.3 ms | 3.91 ms (±5.8 %) |
+
+`Σ-UOV` (`uov-sigma`): `keygen` 777 µs (with the expansion and digest of `hvk`),
+`prepare_issue` 144 ns, `blind_issue` 29.9 µs, `verify` 9.47 µs, `unblind` 9.54 µs, the decoding
+of `hvk` 76.1 µs and of the signing key 557 µs.
+
+**Version 0.2.1** changes these figures as follows, measured by alternating runs of the
+benchmarks built before and after each change (2026-11-25 and 2026-11-27, the same M4): the
+multiplication without tables adds about 1 % to signing, the wiping of temporaries about 7 % to
+`blind_issue` (32.0 µs) and to signing, 4 % to key generation, 6 % to the decoding of the signing
+key and 8 ns to each hash of `usk`, and DIT another 36 ns to each hash of `usk` (`prepare_issue`
+about 0.19 µs). The masks behind the barrier, the comparisons in constant time and the check of
+the witness without a branch cost nothing measurable, and neither does DIT on the checks and the
+proofs (within −5 to +3 % in runs with other work on the machine). Sizes do not change.
+
+**After 0.2.1**, the wiping eight bytes at a time and of more secrets (`docs/constant-time.md`,
+"What the move cost, and what is left") makes signing about 10 % faster than in 0.2.1, key
+generation 12 % and the expansion of a seed 14 % (one process holding both versions, alternated
+batch by batch, on the M4, 2026-11-27), and leaves the public map at a secret point and the
+proofs as they were (within ±5 % in alternating criterion runs, with other work on the machine).
+On x86-64, which runs the portable code, everything is much slower: on an AMD EPYC Milan (a KVM
+guest at a load average of 97 of 128, the process pinned to one core, 2026-11-27),
+`BlindIssue` took 477 µs, the holder's `Verify` 545 µs and an attestation at `Fast` 423 ms, where
+the M4 takes 32 µs, 9.6 µs and 11 ms. The products of GF(2⁸) multiply eight bytes at a time
+without the table lookups of NEON's `TBL`, and those of GF(2¹²⁸) without a carry-less
+multiplication instruction. x86-64 processors have `PSHUFB` (SSSE3) and `PCLMULQDQ` for them,
+outside the baseline target, so that they would be detected at run time: this code does not use
+them yet.
+
+* **Degree 16 against degree 2.** At these parameters degree 16 is smaller and faster in every
+  cell: proofs 3.8 to 4.7 times shorter, checks 2.1 to 3.4 times faster, and proving 1.6 to 2.2
+  times faster in `Small` and 1.0 to 1.3 times in `Fast`, where the prover's 16 evaluation points
+  cost nearly what the longer VOLE rows of degree 2 cost.
+* **Where the time goes.** Proofs and checks are dominated by the VOLE layer (the tree, the
+  leaves and the expansion of the rows: 11.2 ms to commit and 11.1 ms to reconstruct the rows
+  of an attestation in the small profile, 1.6 ms in the fast one, `voleith`'s benchmarks). The
+  helper's check at `k = 5` is six verifications. `VOLEITH_TRACE=1` prints the phases of each
+  proof and check (`examples/uov_probe.rs`).
+* **The same day, the lattice instantiation**, for the comparison (23:52-23:55, load average 3.9
+  to 4.3, the default extractable build, Jali 0.3.4):
+  `cargo bench --locked --bench lattice --features lattice -- 'lattice-(pcreds|vsis)' --save-baseline final`.
+  Sizes as in the paper's `tab:sizes` (an attestation 504,620 bytes, `π` at `k = 5` 2,851,768, a
+  credential 6144, a membership proof 471,404, an attestation request 170,316). Times: `attest`
+  502 ms (±9.4 %), `check_attestation` 257 ms, `request_credential/k=5` 251 ms (±15.7 %),
+  `unblind` 106 µs, `evaluate_request/k=5` 1.38 s, `blind_issue` (`lattice-vsis`) 219 µs,
+  `respond` 277 µs, `prove` 512 ms (±23.4 %), `verify` 202 ms, `request_attestation` 138 ms
+  (±24.1 %) and `receive_attestation_request` 52.1 ms (±7.5 %). With identical sizes, these are
+  below the paper's lattice row (`tab:comparison`): 2.5 to 2.6 times for the three checks (0.650
+  s, 3.65 s, 0.528 s in the paper), 1.7 to 2.8 times for the three provers (1.18 s, 0.692 s,
+  0.868 s), whose rejection sampling makes them vary, but only 1.1 and 1.4 times for `BlindIssue`
+  and `Unblind` (0.246 and 0.145 ms), which run no Jali proof. The move of `aes` to 0.9.4 does not
+  explain it: with 0.9.3 restored, `check_attestation` took 258 ms and `verify` 228 ms (±7.5 %).
+  The repository does not hold the run behind the paper's row, so the cause is not determined,
+  and that row should be measured again before it is cited.
+
+Measured again on 2026-11-25 after the integration of the crates into this workspace (the branch
+`uov`, version 0.1.1 with the integration, uncommitted), on battery power with Low Power Mode off,
+where a control (`voleith`'s `field/mul/1024` and `vole/commit/faest-v2-128f`) ran within 2.2 %
+of its time on AC power: every function of `uov-pcreds` within −10.4 % and +2.5 % of the figures
+above (`cargo bench --bench uov --features uov -- --baseline final`). With `zeroize` 1.9.2
+(`docs/design-notes.md`), `keygen` takes 648 µs and the decoding of the signing key 435 µs.
+
+## The cost of the feature `constant-time` against the paper's table (2026-11-30)
+
+The paper's running-time table (`tab:comparison`) measured again with Jali 0.4.1 and
+`ntru-trapdoor` 0.2.1, in two builds of the benchmarks: `--features lattice,uov` (without the
+feature, the default since 0.3.0) and `--features lattice,uov,constant-time`. Apple M4 (4
+performance and 6 efficiency cores, AC power), rustc 1.100.1, criterion's mean of each run, the
+median over interleaved rounds: two for the pairing-based pairs and three for `ps-dy`, three for
+the UOV variant `Small` (the paper's), and three for the lattice row, measured after Jali moved
+its selections to the `cmov` crate on AArch64. The rounds of one cell differ by up to 13 % in the
+pairing-based provers and by less than 3 % in most other cells, so a smaller difference is not
+resolved there.
+
+What the paper's rows measured:
+
+- `Σ-PS` and `Σ-BBS`: commit `ec41fe6` (2026-11-24), where `PrimeGroup::multi_scalar_mul`
+  always took the constant-time `sum_of_products` on secret scalars. Since 0.3.0 that takes the
+  feature `constant-time`, so these rows are the constant-time ones.
+- `Σ-UOV`: before `uov` 0.2.1 (its table-free products, wiping and DIT), with little protection.
+- `Σ-vSIS`: an earlier run with older Jali and `ntru-trapdoor` releases, already 1.7 to 2.8
+  times slower than the same benchmarks on 2026-11-24 (the section "Version 0.1.1 (Jali 0.3.4)"
+  above).
+
+With the feature, in milliseconds, the paper's value in parentheses:
+
+| base | tag | attest | check | request | unblind | check (`k = 5`) | issue | prove | verify |
+|---|---|---|---|---|---|---|---|---|---|
+| `Σ-PS` | DDH | 4.62 (4.64) | 2.51 (2.53) | 1.64 (1.65) | 2.04 (2.05) | 13.1 (13.1) | 0.423 (0.434) | 3.31 (3.46) | 1.84 (1.88) |
+| `Σ-PS` | DY | 4.21 (4.23) | 2.29 (2.32) | 1.42 (1.41) | 2.00 (2.03) | 11.9 (12.1) | 0.421 (0.430) | 3.37 (3.30) | 1.92 (1.93) |
+| `Σ-BBS` | DDH | 2.87 (2.86) | 2.68 (2.61) | 1.83 (1.69) | 1.74 (1.71) | 14.2 (13.9) | 0.321 (0.274) | 1.81 (1.80) | 2.06 (2.06) |
+| `Σ-BBS` | DY | 2.46 (2.55) | 2.47 (2.45) | 1.48 (1.50) | 1.71 (1.73) | 13.0 (13.3) | 0.266 (0.268) | 1.79 (1.82) | 2.04 (2.05) |
+| `Σ-UOV` | Hash | 22.4 (21.9) | 13.0 (12.7) | 16.6 (16.0) | 0.0090 (0.0095) | 73.2 (73.8) | 0.0276 (0.030) | 17.4 (17.0) | 10.3 (10.7) |
+| `Σ-vSIS` | LWR | 713 (1180) | 320 (650) | 424 (692) | 0.0862 (0.145) | 1723 (3650) | 0.336 (0.246) | 600 (868) | 205 (528) |
+
+With the feature against without it, the ratio of the times:
+
+| base | tag | attest | check | request | unblind | check (`k = 5`) | issue | prove | verify |
+|---|---|---|---|---|---|---|---|---|---|
+| `Σ-PS` | DDH | 1.11 | 0.96 | 1.17 | 0.97 | 1.02 | 1.05 | 1.10 | 0.94 |
+| `Σ-PS` | DY | 1.21 | 0.98 | 1.17 | 1.00 | 1.00 | 1.01 | 1.14 | 1.02 |
+| `Σ-BBS` | DDH | 1.12 | 1.02 | 1.23 | 0.95 | 1.02 | 1.15 | 1.05 | 1.01 |
+| `Σ-BBS` | DY | 1.12 | 1.01 | 1.12 | 1.01 | 1.00 | 1.00 | 1.09 | 1.00 |
+| `Σ-UOV` | Hash | 1.02 | 1.03 | 1.03 | 1.00 | 1.01 | 1.27 | 1.04 | 0.99 |
+| `Σ-vSIS` | LWR | 1.22 | 1.38 | 1.85 | 1.01 | 1.37 | 0.99 | 1.38 | 1.14 |
+
+- **Pairing-based.** With the feature the rows are those of the paper, within 4 % but for
+  `Σ-BBS`/DDH's `BlindIssue` and request, whose two rounds differ by 37 % and 5 %. The feature
+  costs 5 % to 23 % in the provers (attest, request, prove), where the secret sums of products
+  take the constant-time method, and nothing measurable in the checks, which compute on public
+  data. Without it the provers run 10 % to 17 % below the paper's figures.
+- **UOV.** With the feature the row is that of the paper, within 8 %. The feature costs 27 % in
+  `BlindIssue`, one UOV signature (the Gaussian elimination's pivot search without a branch,
+  and DIT, which the M4 has), and 0 % to 4 % elsewhere.
+- **Lattice.** The feature costs 22 % to 85 % in the Jali proofs and 14 % to 38 % in their
+  checks, whose arithmetic takes the same constant-time paths. Of these, the `cmov` crate on
+  AArch64 adds 7 % to 11 % (the build before it: attest 658 ms, check 298 ms, request 396 ms,
+  check at `k = 5` 1.60 s, prove 541 ms, verify 185 ms). `BlindIssue` and `Unblind` do not
+  change. With the feature, every Jali-based cell is 1.6 to 2.6 times below the paper's stale
+  row, and `BlindIssue` 1.37 times above it: `ntru-trapdoor` 0.2.0 made `SampPre` constant time
+  at `Params::PCS` in every build.

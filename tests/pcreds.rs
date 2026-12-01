@@ -3,11 +3,9 @@
 //! distinct attesters, recipient binding, membership proofs, and the fixed sizes reported in the
 //! paper.
 
-use ark_bls12_381::{Bls12_381, G1Projective};
-use ark_ec::PrimeGroup;
-use ark_ff::{One, Zero};
 use predicate_credential_system::{
     Error,
+    curve::{Bls12_381, G1Projective, Pairing, WireElement},
     hash::bls12_381::G1Hasher,
     kiprf::{DDH, DY, ProtocolTag},
     pcreds::{
@@ -204,19 +202,19 @@ fn full_flow<B: Base<E>, T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64) 
 
     // Tampering is detected.
     let mut bad = attestations[1].clone();
-    bad.proof.challenge += <E as ark_ec::pairing::Pairing>::ScalarField::one();
+    bad.proof.challenge += <E as Pairing>::Scalar::ONE;
     assert_eq!(
         pcreds.check_attestation(&hvk, &message.id, &bad),
         Err(Error::InvalidProof)
     );
     let mut bad = attestations[1].clone();
-    bad.tag = G1::zero();
+    bad.tag = WireElement(G1::IDENTITY);
     assert!(!pcreds.verify_attestation(&hvk, &message.id, &bad));
     let mut bad = attestations[1].clone();
     bad.tag = attestations[2].tag;
     assert!(!pcreds.verify_attestation(&hvk, &message.id, &bad));
     let mut bad = message.clone();
-    bad.id = G1::generator();
+    bad.id = WireElement(G1::GENERATOR);
     assert!(pcreds.evaluate_request(&helper, &bad, b"req-2").is_err());
 }
 
@@ -332,14 +330,14 @@ fn inadmissible_keys_and_non_members_are_refused() {
     } = world::<Bk>(b"test/negative", 7);
     // A PS key whose G1 and G2 halves disagree is not in V_pp.
     let mut bad = helper.key().vk().clone();
-    bad.y1 += G1::generator();
+    bad.y1 += G1::GENERATOR;
     assert_eq!(pcreds.helper_key(&bad).err(), Some(Error::InvalidKey));
     assert!(pcreds.helper_key(helper.key().vk()).is_ok());
     // A credential that does not verify cannot be shown: the prover refuses the witness.
     let hvk = helper.key().clone();
     let newcomer = pcreds.register(&hvk, &mut rng).expect("register");
     let mut forged = members[0].1.as_inner().clone();
-    forged.s2 += G1::generator();
+    forged.s2 += G1::GENERATOR;
     assert_eq!(
         pcreds.credential(&hvk, &members[0].0, forged).err(),
         Some(Error::InvalidCredential)

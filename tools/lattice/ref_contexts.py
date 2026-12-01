@@ -26,7 +26,7 @@ sys.path.insert(0, HERE)
 import ref_oracles as ro  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
-JALI_VERSION = b"0.3.0"
+JALI_VERSION = b"0.4.1"
 PLACEMENT = b"R_att:s=bdlop;R_Possess:s=bdlop"
 ARGUMENT = b"jali-extractable:rom"
 SETS = ["tag-beta443", "att-lr3-beta439", "iss-lr3-beta439", "possess-lr3-beta439"]

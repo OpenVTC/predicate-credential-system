@@ -43,8 +43,8 @@ threshold.
   `π_iss` first.)
 
 ```rust
-use ark_bls12_381::{Bls12_381, G1Projective};
 use predicate_credential_system::{
+    curve::{Bls12_381, G1Projective},
     Error,
     hash::bls12_381::G1Hasher,
     kiprf::DDH,
@@ -148,8 +148,8 @@ recorded (below). What the code cannot do for you:
   `sk`.
 
 ```rust
-use ark_bls12_381::{Bls12_381, G1Projective};
 use predicate_credential_system::{
+    curve::{Bls12_381, G1Projective},
     Error,
     hash::bls12_381::G1Hasher,
     kiprf::DDH,
@@ -209,8 +209,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ark_bls12_381::{Bls12_381, G1Projective};
 use predicate_credential_system::{
+    curve::{Bls12_381, G1Projective},
     Error,
     hash::bls12_381::G1Hasher,
     kiprf::DDH,
@@ -356,8 +356,8 @@ deployment, sessions and contact names. The lattice helper has more to look afte
   is not implemented). Rotation also splits the attesters' anonymity sets by key. At `2^48`
   issuances per key, rotation is not expected in practice.
 * **Memory and time per request.** Verifying one attestation is a Jali verification of about
-  3.5 s (Apple M4) and up to 0.7 GB at one thread in the plain build (feature `lattice-plain`),
-  and about as long and up to 0.75 GB in the default, extractable build. `evaluate_request` verifies `π_iss` and then the
+  0.24 s at one thread (Apple M4, Jali 0.3.4) and up to about 0.25 GB in the default, extractable
+  build, and up to about 0.18 GB in the plain build (feature `lattice-plain`). `evaluate_request` verifies `π_iss` and then the
   attestations of the request, each at most once and none of a tag already counted. The requester
   chooses their number, so **set a limit**: `Policy::threshold(k)?.with_max_attestations(m)`
   refuses a request with more than `m` attestations before any proof is verified
@@ -412,7 +412,7 @@ use rand::rngs::OsRng;
 
 # fn main() -> Result<(), predicate_credential_system::Error> {
 let pcreds = LatticeProtocol::setup(b"example.org/community")?;
-// every attestation costs the helper seconds: limit their number per request
+// every attestation costs the helper about a quarter of a second: limit their number per request
 let policy = Policy::threshold(2)?.with_max_attestations(8)?;
 // the operating system's CSPRNG: the trapdoor is a function of the RNG's output
 let mut rng = OsRng;
@@ -425,6 +425,55 @@ assert_eq!(stored[8481..], 1000u64.to_le_bytes());
 let restored = pcreds.restore_helper(&stored, policy, IssuanceRecord::new())?;
 assert_eq!(restored.key(), helper.key());
 assert!(1000 < Q_MAX);
+# Ok(())
+# }
+```
+
+## The UOV instantiation (feature `uov`)
+
+The UOV instantiation (`pcreds::uov::UovProtocol<V>`, `Σ-UOV` with `Tag_Hash` and
+VOLE-in-the-head proofs) is a backend of the same protocol, so everything above applies to it
+unchanged: the policy, root admission, the record `I`, one key per deployment, sessions and
+contact names. Its helper is simpler to run than the lattice one:
+
+* **The helper's randomness.** `helper_keygen` draws the 32-byte seed of the UOV key from the
+  RNG, and every `respond` that issues draws a 16-byte salt. Give both a CSPRNG seeded by the
+  operating system (`rand::rngs::OsRng`): a fixed seed makes the signing key public.
+* **No issuance count.** UOV signing keeps no state, so the key has no cap, needs no reservation
+  before issuing, and can serve several processes at once, provided they share one issuance store
+  (above). The stored helper is `digest ‖ hvk ‖ seed`, 46,655 bytes, and its last 32 bytes are the
+  secret: protect the stored key as the signing key it is. Restoring it expands the key, in about
+  0.6 ms.
+* **One variant per deployment.** The variant (`Small`, `Fast`, `SmallDegree2`, `FastDegree2`)
+  enters the name of the instantiation and the encoding of its parameters, so every party of a
+  deployment builds with the same one, and objects of another variant are refused. `Small` has
+  the shorter proofs and `Fast` the faster checks.
+* **Time and memory per request.** Verifying one attestation takes 12.7 ms (`Small`) or 3.35 ms
+  (`Fast`) on an Apple M4, a request at `k = 5` 73.8 or 19.2 ms, with a few megabytes of memory.
+  Limit the number of attestations per request all the same (`with_max_attestations`). Every
+  proof of a kind has one length per variant, which the decoders and verifiers check before any
+  other work: an attestation has 33,671 bytes (`Small`) or 48,324 (`Fast`).
+* **What is not covered.** No theorem of the paper covers this instantiation as implemented
+  ([Design notes](./design-notes.md#the-uov-instantiation-feature-uov)), and its timing was
+  screened on AArch64 only ([Constant-time behaviour](./constant-time.md)).
+
+```rust
+use predicate_credential_system::pcreds::{
+    IssuanceRecord, Policy,
+    uov::{Small, UovProtocol},
+};
+use rand::rngs::OsRng;
+
+# fn main() -> Result<(), predicate_credential_system::Error> {
+let pcreds = UovProtocol::<Small>::setup(b"example.org/community")?;
+let policy = Policy::threshold(2)?.with_max_attestations(8)?;
+// the operating system's CSPRNG: the UOV key is a function of the RNG's output
+let mut rng = OsRng;
+let helper = pcreds.helper_keygen(policy, &mut rng); // UOV key generation, under a millisecond
+let stored = helper.to_bytes()?; // digest ‖ hvk ‖ seed, no issuance count to keep
+assert_eq!(stored.len(), 46_655);
+let restored = pcreds.restore_helper(&stored, policy, IssuanceRecord::new())?;
+assert_eq!(restored.key(), helper.key());
 # Ok(())
 # }
 ```

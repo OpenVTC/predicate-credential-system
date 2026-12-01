@@ -76,9 +76,11 @@
 //!   the call (`RegisterFailed`, `CredentialRequestFailed`), as in the protocol box. A
 //!   [`Protocol`] exists only for parameters that passed [`Backend::check_params`], which
 //!   refuses a tag instance under which every evaluation is `⊥`.
-//! * **Plain Fiat–Shamir.** The theorem of the paper assumes an online simulation-extractable
-//!   NIZK; the pairing instantiation compiles its sigma protocols with plain Fiat–Shamir
-//!   (extraction by rewinding).
+//! * **Plain Fiat–Shamir.** The theorem of the paper assumes a straight-line weak
+//!   simulation-extractable NIZK. The pairing instantiation compiles its sigma protocols with
+//!   plain Fiat–Shamir, whose straight-line extraction the paper proves in the algebraic group
+//!   model with random oracles (its Appendix A, "Straight-line extraction in the AGM"). The
+//!   lattice instantiation proves with Katsumata's transform by default (module `lattice`).
 
 use core::fmt;
 use std::collections::BTreeMap;

@@ -48,8 +48,8 @@ pub mod ring;
 pub mod sets;
 pub(crate) mod xof;
 
+use crate::wipe::Secret;
 use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::Zeroizing;
 
 pub use self::ring::{Rq, Ternary};
 use crate::error::Error;
@@ -98,7 +98,7 @@ pub const E_COUNT: usize = M.div_ceil(E_DEG);
 pub const Q_MAX: u64 = 1 << 48;
 /// The Jali release this crate is built against and pins exactly (`Cargo.toml`). It enters the
 /// digest of the lattice `pp`: Jali promises no stability of its proof encoding or transcripts.
-pub const JALI_VERSION: &str = "0.3.0";
+pub const JALI_VERSION: &str = "0.4.1";
 /// Whether the lattice proofs of this build are straight-line extractable: Jali's extractable
 /// mode (Katsumata's transform, CRYPTO 2021, in the classical random-oracle model) by default,
 /// plain Fiat–Shamir with the feature `lattice-plain` unless `lattice-extractable` overrides it.
@@ -134,8 +134,8 @@ const _: () = {
 /// drop: the seed bridge from the crate's rand-0.8 RNG to the seeded entry points of Jali
 /// (`Compiled::prove_bytes_with_seed`) and of `ntru-trapdoor` (`trapgen`, `samp_pre`). Draw one
 /// per call and never reuse it.
-pub(crate) fn fresh_seed<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Zeroizing<[u8; 32]> {
-    let mut seed = Zeroizing::new([0u8; 32]);
+pub(crate) fn fresh_seed<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Secret<[u8; 32]> {
+    let mut seed = Secret::new([0u8; 32]);
     rng.fill_bytes(&mut *seed);
     seed
 }

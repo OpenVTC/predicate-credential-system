@@ -8,7 +8,7 @@ use rand::{CryptoRng, RngCore};
 use crate::{
     ProtoError,
     meta::{ProofContext, StatementMeta, id_binding},
-    scheme::{Bk, G1, point_text, scalar_text},
+    scheme::{Bk, Tag, point_text, scalar_text},
     token::verify_spend,
     vetter::HiddenAttestation,
     vtc::{Submission, Vtc},
@@ -50,7 +50,7 @@ impl ApplicantEngine {
         })
     }
 
-    pub fn id(&self) -> &G1 {
+    pub fn id(&self) -> &Tag {
         self.user.id()
     }
 

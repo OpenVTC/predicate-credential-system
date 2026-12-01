@@ -281,7 +281,7 @@ impl Valid for IssuanceRecord {
 
 /// Decodes the encoding of a record: the count, then the identifiers in STRICTLY increasing
 /// order, which is how the record is encoded. Implementation note: the decoder of a set in
-/// arkworks collects its elements, so an encoding that lists them out of order or twice would
+/// `ark-serialize` collects its elements, so an encoding that lists them out of order or twice would
 /// decode as well, and one record would have several encodings; this one refuses them
 /// ([`crate::serialization`], "every accepted byte string is the unique encoding of the value it
 /// decodes to").
@@ -411,7 +411,9 @@ impl<Bk: Backend, S> Helper<Bk, S> {
 
 impl<Bk: Backend, S> Drop for Helper<Bk, S> {
     fn drop(&mut self) {
-        self.sk.zeroize();
+        if crate::wipe::ENABLED {
+            self.sk.zeroize();
+        }
     }
 }
 
@@ -492,7 +494,9 @@ impl<Bk: Backend> User<Bk> {
 
 impl<Bk: Backend> Drop for User<Bk> {
     fn drop(&mut self) {
-        self.usk.zeroize();
+        if crate::wipe::ENABLED {
+            self.usk.zeroize();
+        }
     }
 }
 
@@ -550,7 +554,9 @@ impl<Bk: Backend> Eq for Credential<Bk> {}
 
 impl<Bk: Backend> Drop for Credential<Bk> {
     fn drop(&mut self) {
-        self.inner.zeroize();
+        if crate::wipe::ENABLED {
+            self.inner.zeroize();
+        }
     }
 }
 
@@ -591,7 +597,9 @@ impl<Bk: Backend> IssuanceState<Bk> {
 
 impl<Bk: Backend> Drop for IssuanceState<Bk> {
     fn drop(&mut self) {
-        self.tau.zeroize();
+        if crate::wipe::ENABLED {
+            self.tau.zeroize();
+        }
     }
 }
 

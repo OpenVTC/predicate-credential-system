@@ -82,13 +82,12 @@
 
 mod common;
 
-use ark_bls12_381::Fr;
-use ark_ec::PrimeGroup;
-use ark_ff::{Field, One, UniformRand, Zero};
 use ark_serialize::CanonicalSerialize;
 use common::{BBS, BaseTest, Bk, DDH, DY, Deployment, E, G1, G2, Member, PS};
+use ff::Field;
 use predicate_credential_system::{
     Error,
+    curve::{PrimeGroup, Scalar as Fr, ScalarField, WireElement, WireScalar},
     hash::duplex_sponge::{DuplexSponge, derive_session_id, squeeze_scalar},
     kiprf::{KIPRF, ProtocolTag},
     pcreds::{
@@ -119,8 +118,8 @@ const CONTEXTS: u64 = 0xF1F1_0006;
 /// `x ← Z_p^*`.
 fn nonzero(rng: &mut StdRng) -> Fr {
     loop {
-        let x = Fr::rand(rng);
-        if !x.is_zero() {
+        let x = Fr::uniform(rng);
+        if !bool::from(x.is_zero()) {
             return x;
         }
     }
@@ -179,11 +178,7 @@ impl Algebra for PS {
             <PS as Base<E>>::verify(&(), vk, &usk, &cred),
             "the extracted credential verifies on the extracted usk"
         );
-        assert_eq!(
-            ps_rerand(&cred, Fr::one(), t),
-            *show,
-            "ReRand(cred; (1, t))"
-        );
+        assert_eq!(ps_rerand(&cred, Fr::ONE, t), *show, "ReRand(cred; (1, t))");
     }
 }
 
@@ -204,14 +199,14 @@ impl Algebra for BBS {
         let &[usk, rho, r1, e, r3, _, _] = extracted else {
             panic!("the witness of R_Possess of Σ-BBS is (usk, ρ, r_1, e, r_3, u, v)");
         };
-        let a = show.a_bar * (r3 * r1.inverse().expect("case (a): r_1 ≠ 0"));
+        let a = show.a_bar * (r3 * r1.invert().expect("case (a): r_1 ≠ 0"));
         let cred = BBSCredential { a, e, rho };
         assert!(
             <BBS as Base<E>>::verify(pp, vk, &usk, &cred),
             "the extracted credential verifies on the extracted usk"
         );
         assert_eq!(cred, *holder, "case (a) recovers the holder's credential");
-        let r2 = r3.inverse().expect("r_3 = 1/r_2 ≠ 0");
+        let r2 = r3.invert().expect("r_3 = 1/r_2 ≠ 0");
         assert_eq!(
             bbs_rerand(pp, &usk, &cred, r1, r2),
             *show,
@@ -244,13 +239,13 @@ fn bbs_rerand(pp: &BBSParams<E>, usk: &Fr, cred: &BBSCredential<E>, r1: Fr, r2: 
 /// The witness `(usk, ρ, r_1, e, r_3 = 1/r_2, u = 1/r_1, v = e/r_1)` of `R_Possess` of `Σ-BBS`
 /// for the show `bbs_rerand(.., r_1, r_2)`.
 fn bbs_show_witness(usk: Fr, cred: &BBSCredential<E>, r1: Fr, r2: Fr) -> Vec<Fr> {
-    let u = r1.inverse().expect("r_1 ≠ 0");
+    let u = r1.invert().expect("r_1 ≠ 0");
     vec![
         usk,
         cred.rho,
         r1,
         cred.e,
-        r2.inverse().expect("r_2 ≠ 0"),
+        r2.invert().expect("r_2 ≠ 0"),
         u,
         cred.e * u,
     ]
@@ -279,7 +274,7 @@ trait Forge: ProtocolTag<G1> + 'static {
 impl Forge for DDH {
     /// Clause `t = htag(x)^usk`: `z·htag(x) − c·t = A`, so `t = (z·htag(x) − A)/c`.
     fn solve(&self, point: &Fr, commitment: &G1, challenge: &Fr, response: &Fr) -> G1 {
-        (self.htag(point) * response - *commitment) * challenge.inverse().expect("c ≠ 0")
+        (self.htag(point) * response - *commitment) * challenge.invert().expect("c ≠ 0")
     }
 }
 
@@ -287,7 +282,7 @@ impl Forge for DY {
     /// Clause `t^usk = g_1 t^{-x}`: `z·t − c·(g_1 − x·t) = A`, so `t = (A + c·g_1)/(z + c·x)`.
     fn solve(&self, point: &Fr, commitment: &G1, challenge: &Fr, response: &Fr) -> G1 {
         let scale = (*response + *challenge * point)
-            .inverse()
+            .invert()
             .expect("z + c·x ≠ 0");
         (*commitment + *self.generator() * challenge) * scale
     }
@@ -334,7 +329,7 @@ fn fork(relation: &PairingRelation<E>, witness: &[Fr], ctx: &[u8], seed: u64) ->
     assert_eq!(again, commitment, "one tape, one commitment");
     let mut oracle = StdRng::seed_from_u64(seed ^ REPROGRAMMED_ORACLE);
     let second = loop {
-        let c = Fr::rand(&mut oracle);
+        let c = Fr::uniform(&mut oracle);
         if c != challenge {
             break c;
         }
@@ -346,7 +341,7 @@ fn fork(relation: &PairingRelation<E>, witness: &[Fr], ctx: &[u8], seed: u64) ->
         &mut StdRng::seed_from_u64(seed ^ INDEPENDENT_TAPE),
     )
     .expect("commit");
-    let third = Fr::rand(&mut oracle);
+    let third = Fr::uniform(&mut oracle);
     let third_responses = respond(state, witness, &third).expect("respond");
     Fork {
         commitment,
@@ -386,7 +381,7 @@ impl Fork {
         );
         assert_eq!(extract(relation, a3, (c1, z1), (c3, z3)), None);
         let mut tampered = z2.to_vec();
-        tampered[0] += Fr::one();
+        tampered[0] += Fr::ONE;
         assert_eq!(
             extract(relation, a, (c1, z1), (c2, &tampered)),
             None,
@@ -443,8 +438,11 @@ fn attestation_parts<B: Algebra, T: Forge>(
     rng: &mut StdRng,
 ) -> AttestationParts<B> {
     let (params, vk) = (pcreds.params(), hvk.vk());
-    let usk = *source.user.expose_key();
-    let x_q = pcreds.recipient_point(vk, recipient).expect("H_req");
+    let usk = source.user.expose_key().0;
+    let x_q = pcreds
+        .recipient_point(vk, &WireElement(*recipient))
+        .expect("H_req")
+        .0;
     let tag = params.tag.eval(&usk, &x_q).expect("Tag(usk_P, x_Q) ≠ ⊥");
     let (show, omega) = B::rerand(&params.base, vk, &usk, source.cred.as_inner(), rng);
     let relation = Bk::<B, T>::attestation_relation(params, vk, &show, &tag, &x_q).expect("R_att");
@@ -466,7 +464,7 @@ fn membership_parts<B: Algebra, T: Forge>(
     rng: &mut StdRng,
 ) -> (B::Show, PairingRelation<E>, Vec<Fr>) {
     let (params, vk) = (pcreds.params(), hvk.vk());
-    let usk = *holder.user.expose_key();
+    let usk = holder.user.expose_key().0;
     let (show, omega) = B::rerand(&params.base, vk, &usk, holder.cred.as_inner(), rng);
     let relation = Bk::<B, T>::possession_relation(params, vk, &show).expect("R_Possess");
     let witness = possession_witness::<B>(usk, holder.cred.as_inner(), &omega);
@@ -485,18 +483,21 @@ fn accepted_attestation<B: Algebra, T: Forge>(
     rng: &mut StdRng,
 ) {
     let (params, vk) = (pcreds.params(), hvk.vk());
-    let x_q = pcreds.recipient_point(vk, recipient).expect("H_req");
+    let x_q = pcreds
+        .recipient_point(vk, &WireElement(*recipient))
+        .expect("H_req")
+        .0;
     let tag = params.tag.eval(usk, &x_q).expect("Tag(usk, x_Q) ≠ ⊥");
     let relation = Bk::<B, T>::attestation_relation(params, vk, show, &tag, &x_q).expect("R_att");
     let ctx = pcreds.attestation_context(vk).expect("ctx");
     let proof = fiat_shamir::prove(&relation, witness, &ctx, rng).expect("a witness of R_att");
     let attestation = Attestation {
-        tag,
+        tag: WireElement(tag),
         show: show.clone(),
         proof,
     };
     assert_eq!(
-        pcreds.check_attestation(hvk, recipient, &attestation),
+        pcreds.check_attestation(hvk, &WireElement(*recipient), &attestation),
         Ok(())
     );
 }
@@ -579,18 +580,18 @@ fn extractor_on_identifier_proof<B: Algebra, T: Forge>(label: &[u8], seed: u64) 
     let contact = b"member-0@example";
     let (pcreds, hvk) = (&dep.pcreds, &dep.hvk);
     let params = pcreds.params();
-    let x0 = *hvk.identifier_point();
+    let x0 = hvk.identifier_point().0;
     let request = pcreds
         .request_attestation(hvk, &requester, &ssid, contact, &mut dep.rng)
         .expect("π_id");
-    let relation = Bk::<B, T>::identifier_relation(params, &request.id, &x0).expect("R_Tag");
+    let relation = Bk::<B, T>::identifier_relation(params, &request.id.0, &x0).expect("R_Tag");
     let ctx = pcreds.identifier_context(&ssid, contact);
     assert!(
         fiat_shamir::verify(&relation, &ctx, &request.proof),
         "the protocol's π_id is a proof of the rebuilt statement under the rebuilt context"
     );
 
-    let witness = [*requester.expose_key()];
+    let witness = [requester.expose_key().0];
     let run = fork(&relation, &witness, &ctx, seed);
     let forked = AttestationRequest {
         id: request.id,
@@ -599,7 +600,7 @@ fn extractor_on_identifier_proof<B: Algebra, T: Forge>(label: &[u8], seed: u64) 
     assert!(pcreds.verify_attestation_request(hvk, &forked, &ssid, contact));
     let extracted = run.extract(&relation);
     assert_eq!(extracted, witness, "the requester's key");
-    assert_eq!(params.tag.eval(&extracted[0], &x0), Some(*requester.id()));
+    assert_eq!(params.tag.eval(&extracted[0], &x0), Some(requester.id().0));
 }
 
 /// `π_att`, `R_att` at `(hvk, σ*, t, x_Q)`: from an attestation the recipient accepts, the
@@ -614,11 +615,11 @@ fn extractor_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let recipient = dep.register();
     let (pcreds, hvk, source) = (&dep.pcreds, &dep.hvk, &dep.members[0]);
     let (params, vk) = (pcreds.params(), hvk.vk());
-    let parts = attestation_parts(pcreds, hvk, source, recipient.id(), &mut dep.rng);
+    let parts = attestation_parts(pcreds, hvk, source, &recipient.id().0, &mut dep.rng);
     let ctx = pcreds.attestation_context(vk).expect("ctx");
     let run = fork(&parts.relation, &parts.witness, &ctx, seed);
     let attestation = Attestation {
-        tag: parts.tag,
+        tag: WireElement(parts.tag),
         show: parts.show.clone(),
         proof: run.proof.clone(),
     };
@@ -632,7 +633,7 @@ fn extractor_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         extracted, parts.witness,
         "linear relations: the prover's witness"
     );
-    assert_eq!(extracted[0], *source.user.expose_key(), "the source's key");
+    assert_eq!(extracted[0], source.user.expose_key().0, "the source's key");
     // one usk for every clause: the tag clause alone ...
     assert_eq!(params.tag.eval(&extracted[0], &parts.x_q), Some(parts.tag));
     // ... and the clauses of Π_Possess alone (the tag clause allocates no variable)
@@ -647,7 +648,9 @@ fn extractor_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         &extracted,
         source.cred.as_inner(),
     );
-    let extracted_user = pcreds.user(hvk, extracted[0]).expect("Tag(usk, x_0) ≠ ⊥");
+    let extracted_user = pcreds
+        .user(hvk, WireScalar(extracted[0]))
+        .expect("Tag(usk, x_0) ≠ ⊥");
     assert_eq!(
         extracted_user.id(),
         source.user.id(),
@@ -655,7 +658,7 @@ fn extractor_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     );
     assert!(pcreds.verify_credential(hvk, &extracted_user, &source.cred));
     let mut wrong = extracted.clone();
-    wrong[0] += Fr::one();
+    wrong[0] += Fr::ONE;
     assert!(!parts.relation.is_satisfied_by(&wrong));
     assert!(!possession.is_satisfied_by(&wrong));
     assert_ne!(params.tag.eval(&wrong[0], &parts.x_q), Some(parts.tag));
@@ -672,11 +675,11 @@ fn extractor_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let attestations = dep.attestations(&requester);
     let ssid = dep.ssid();
     let (pcreds, hvk) = (&dep.pcreds, &dep.hvk);
-    let (params, vk, x0) = (pcreds.params(), hvk.vk(), *hvk.identifier_point());
+    let (params, vk, x0) = (pcreds.params(), hvk.vk(), hvk.identifier_point().0);
     let (message, state) = pcreds
         .request_credential(hvk, &requester, attestations, &ssid, &mut dep.rng)
         .expect("request");
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id, &x0)
+    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id.0, &x0)
         .expect("R_iss");
     let ctx = pcreds
         .issuance_context(vk, &ssid, &message.attestations)
@@ -686,7 +689,7 @@ fn extractor_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         "the protocol's π_iss is a proof of the rebuilt statement under the rebuilt context"
     );
 
-    let witness = [*requester.expose_key(), *state.expose_tape()];
+    let witness = [requester.expose_key().0, state.expose_tape().0];
     let run = fork(&relation, &witness, &ctx, seed);
     let forked = CredentialRequest {
         proof: run.proof.clone(),
@@ -699,14 +702,14 @@ fn extractor_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
 
     let extracted = run.extract(&relation);
     assert_eq!(extracted, witness, "(usk, τ) of the requester");
-    assert_eq!(params.tag.eval(&extracted[0], &x0), Some(message.id));
+    assert_eq!(params.tag.eval(&extracted[0], &x0), Some(message.id.0));
     assert_eq!(
         B::prepare_issue(&params.base, vk, &extracted[0], &extracted[1]),
         Some(message.request.clone()),
         "R_PrepareIssue"
     );
     assert_ne!(
-        B::prepare_issue(&params.base, vk, &(extracted[0] + Fr::one()), &extracted[1]),
+        B::prepare_issue(&params.base, vk, &(extracted[0] + Fr::ONE), &extracted[1]),
         Some(message.request.clone())
     );
     assert_eq!(usk_sharing(&relation), (true, 1));
@@ -717,14 +720,10 @@ fn extractor_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let Reply::PreCredential(pre) = reply else {
         panic!("a valid request is issued");
     };
-    let cred = <Bk<B, T> as Backend>::unblind(params, vk, &extracted[0], &pre, &extracted[1])
+    let (usk_x, tau_x) = (WireScalar(extracted[0]), WireScalar(extracted[1]));
+    let cred = <Bk<B, T> as Backend>::unblind(params, vk, &usk_x, &pre, &tau_x)
         .expect("the extracted witness completes the reply");
-    assert!(<Bk<B, T> as Backend>::verify(
-        params,
-        vk,
-        &extracted[0],
-        &cred
-    ));
+    assert!(<Bk<B, T> as Backend>::verify(params, vk, &usk_x, &cred));
 }
 
 /// `π_prove`, `R_Possess` at `(hvk, σ*)` under `m`: from a membership proof the verifier accepts,
@@ -747,9 +746,11 @@ fn extractor_on_membership_proof<B: Algebra, T: Forge>(label: &[u8], seed: u64) 
 
     let extracted = run.extract(&relation);
     assert_eq!(extracted, witness);
-    assert_eq!(extracted[0], *holder.user.expose_key(), "the holder's key");
+    assert_eq!(extracted[0], holder.user.expose_key().0, "the holder's key");
     B::check_extracted(&params.base, vk, &show, &extracted, holder.cred.as_inner());
-    let extracted_user = pcreds.user(hvk, extracted[0]).expect("Tag(usk, x_0) ≠ ⊥");
+    let extracted_user = pcreds
+        .user(hvk, WireScalar(extracted[0]))
+        .expect("Tag(usk, x_0) ≠ ⊥");
     assert_eq!(
         extracted_user.id(),
         holder.user.id(),
@@ -784,15 +785,15 @@ fn bbs_extraction_covers_a_prover_that_knows_the_issuing_key() {
     let mut rng = StdRng::seed_from_u64(seed);
     let pcreds = Protocol::<Bk<BBS, DDH>>::setup(label).expect("Setup");
     let x = nonzero(&mut rng);
-    let helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::generator() * x), x);
+    let helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::GENERATOR * x), x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
     let (params, vk) = (pcreds.params(), hvk.vk());
     let pp = &params.base;
     let impostor = pcreds.register(&hvk, &mut rng).expect("Register");
     let recipient = pcreds.register(&hvk, &mut rng).expect("Register");
 
-    let (usk, rho) = (*impostor.expose_key(), Fr::rand(&mut rng));
-    let (s, u) = (nonzero(&mut rng), Fr::rand(&mut rng));
+    let (usk, rho) = (impostor.expose_key().0, Fr::uniform(&mut rng));
+    let (s, u) = (nonzero(&mut rng), Fr::uniform(&mut rng));
     let d = pp.b(&usk, &rho);
     let a_bar = d * s;
     let show = BBSShow {
@@ -800,9 +801,9 @@ fn bbs_extraction_covers_a_prover_that_knows_the_issuing_key() {
         b_bar: a_bar * x,
         d,
     };
-    let v = s.inverse().expect("s ≠ 0") - x * u;
-    let witness = [usk, rho, Fr::zero(), -x, Fr::one(), u, v];
-    let x_q = pcreds.recipient_point(vk, recipient.id()).expect("H_req");
+    let v = s.invert().expect("s ≠ 0") - x * u;
+    let witness = [usk, rho, Fr::ZERO, -x, Fr::ONE, u, v];
+    let x_q = pcreds.recipient_point(vk, recipient.id()).expect("H_req").0;
     let tag = params.tag.eval(&usk, &x_q).expect("Tag(usk, x_Q) ≠ ⊥");
     let relation =
         Bk::<BBS, DDH>::attestation_relation(params, vk, &show, &tag, &x_q).expect("R_att");
@@ -810,7 +811,7 @@ fn bbs_extraction_covers_a_prover_that_knows_the_issuing_key() {
     let ctx = pcreds.attestation_context(vk).expect("ctx");
     let run = fork(&relation, &witness, &ctx, seed);
     let attestation = Attestation {
-        tag,
+        tag: WireElement(tag),
         show: show.clone(),
         proof: run.proof.clone(),
     };
@@ -824,17 +825,17 @@ fn bbs_extraction_covers_a_prover_that_knows_the_issuing_key() {
     let &[usk_x, rho_x, r1_x, e_x, r3_x, u_x, v_x] = extracted.as_slice() else {
         panic!("seven variables");
     };
-    assert!(r1_x.is_zero(), "case (b)");
+    assert!(bool::from(r1_x.is_zero()), "case (b)");
     let delta = v_x - e_x * u_x;
-    assert!(!delta.is_zero(), "δ ≠ 0 because D ≠ 1");
+    assert!(!bool::from(delta.is_zero()), "δ ≠ 0 because D ≠ 1");
     let cred = BBSCredential {
         a: a_bar * r3_x,
         e: delta + e_x,
         rho: rho_x,
     };
     assert!(<BBS as Base<E>>::verify(pp, vk, &usk_x, &cred));
-    let omega_2 = r3_x.inverse().expect("r_3 ≠ 0");
-    assert_eq!(bbs_rerand(pp, &usk_x, &cred, Fr::one(), omega_2), show);
+    let omega_2 = r3_x.invert().expect("r_3 ≠ 0");
+    assert_eq!(bbs_rerand(pp, &usk_x, &cred, Fr::ONE, omega_2), show);
     assert_eq!(params.tag.eval(&usk_x, &x_q), Some(tag));
 }
 
@@ -854,9 +855,9 @@ fn shared_witness<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let outsider = dep.register();
     let ssid = dep.ssid();
     let (pcreds, hvk, source) = (&dep.pcreds, &dep.hvk, &dep.members[0]);
-    let (params, vk, x0) = (pcreds.params(), hvk.vk(), *hvk.identifier_point());
-    let outsider_key = *outsider.expose_key();
-    let parts = attestation_parts(pcreds, hvk, source, recipient.id(), &mut dep.rng);
+    let (params, vk, x0) = (pcreds.params(), hvk.vk(), hvk.identifier_point().0);
+    let outsider_key = outsider.expose_key().0;
+    let parts = attestation_parts(pcreds, hvk, source, &recipient.id().0, &mut dep.rng);
     let ctx = pcreds.attestation_context(vk).expect("ctx");
 
     // R_att with the outsider's tag for the recipient and the source's show
@@ -883,10 +884,11 @@ fn shared_witness<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
             Some(Error::WitnessDoesNotSatisfyRelation)
         );
     }
+    let (foreign_tag, x_q) = (WireElement(foreign), WireScalar(parts.x_q));
     let statement = AttestationStatement::<Bk<B, T>> {
         vk,
-        tag: &foreign,
-        point: &parts.x_q,
+        tag: &foreign_tag,
+        point: &x_q,
     };
     assert_eq!(
         <Bk<B, T> as Backend>::prove_attestation(
@@ -920,10 +922,13 @@ fn shared_witness<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     unshared_witness.push(outsider_key);
     let run = fork(&unshared, &unshared_witness, &ctx, seed);
     let extracted = run.extract(&unshared);
-    assert_eq!(extracted[possession_key.index()], *source.user.expose_key());
+    assert_eq!(
+        extracted[possession_key.index()],
+        source.user.expose_key().0
+    );
     assert_eq!(extracted[tag_key.index()], outsider_key);
     let pooled = Attestation {
-        tag: foreign,
+        tag: WireElement(foreign),
         show: parts.show.clone(),
         proof: run.proof.clone(),
     };
@@ -936,22 +941,24 @@ fn shared_witness<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let (message, state) = pcreds
         .request_credential(hvk, &recipient, Vec::new(), &ssid, &mut dep.rng)
         .expect("request");
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, outsider.id(), &x0)
-        .expect("R_iss");
+    let relation =
+        Bk::<B, T>::issuance_relation(params, vk, &message.request, &outsider.id().0, &x0)
+            .expect("R_iss");
     let ctx = pcreds.issuance_context(vk, &ssid, &[]).expect("ctx");
-    let tau = *state.expose_tape();
-    for key in [*recipient.expose_key(), outsider_key] {
+    let tau = state.expose_tape().0;
+    for key in [recipient.expose_key().0, outsider_key] {
         assert!(!relation.is_satisfied_by(&[key, tau]));
         assert_eq!(
             fiat_shamir::prove(&relation, &[key, tau], &ctx, &mut dep.rng).err(),
             Some(Error::WitnessDoesNotSatisfyRelation)
         );
     }
+    let x0_wire = WireScalar(x0);
     let statement = IssuanceStatement::<Bk<B, T>> {
         vk,
         request: &message.request,
         id: outsider.id(),
-        x0: &x0,
+        x0: &x0_wire,
     };
     assert_eq!(
         <Bk<B, T> as Backend>::prove_issuance(
@@ -991,11 +998,11 @@ fn simulated<B: Algebra, T: Forge>(
     let (honest, _) = commit(relation, rng).expect("commit");
     assert_eq!(shape(&honest), equations);
     let challenges = [
-        Fr::rand(rng),
-        Fr::rand(rng),
-        Fr::rand(rng),
-        Fr::zero(),
-        Fr::one(),
+        Fr::uniform(rng),
+        Fr::uniform(rng),
+        Fr::uniform(rng),
+        Fr::ZERO,
+        Fr::ONE,
     ];
     challenges
         .into_iter()
@@ -1035,8 +1042,8 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let ssid = dep.ssid();
     let contact = b"member-0@example";
     let (pcreds, hvk, holder) = (&dep.pcreds, &dep.hvk, &dep.members[0]);
-    let (params, vk, x0) = (pcreds.params(), hvk.vk(), *hvk.identifier_point());
-    let x_q = pcreds.recipient_point(vk, requester.id()).expect("H_req");
+    let (params, vk, x0) = (pcreds.params(), hvk.vk(), hvk.identifier_point().0);
+    let x_q = pcreds.recipient_point(vk, requester.id()).expect("H_req").0;
     let request = pcreds
         .request_attestation(hvk, &requester, &ssid, contact, &mut dep.rng)
         .expect("π_id");
@@ -1054,7 +1061,7 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         .expect("Prove");
     let mut rng = StdRng::seed_from_u64(seed ^ SIMULATOR);
 
-    let relation = Bk::<B, T>::identifier_relation(params, &request.id, &x0).expect("R_Tag");
+    let relation = Bk::<B, T>::identifier_relation(params, &request.id.0, &x0).expect("R_Tag");
     let ctx = pcreds.identifier_context(&ssid, contact);
     for proof in simulated::<B, T>(&relation, ProofKind::Identifier, &mut rng) {
         assert!(!fiat_shamir::verify(&relation, &ctx, &proof));
@@ -1071,7 +1078,7 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     }
 
     let relation =
-        Bk::<B, T>::attestation_relation(params, vk, &attestation.show, &attestation.tag, &x_q)
+        Bk::<B, T>::attestation_relation(params, vk, &attestation.show, &attestation.tag.0, &x_q)
             .expect("R_att");
     let ctx = pcreds.attestation_context(vk).expect("ctx");
     for proof in simulated::<B, T>(&relation, ProofKind::Attestation, &mut rng) {
@@ -1088,7 +1095,7 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
 
     let foreign = params
         .tag
-        .eval(outsider.expose_key(), &x_q)
+        .eval(&outsider.expose_key().0, &x_q)
         .expect("Tag(usk', x_Q) ≠ ⊥");
     let false_statement =
         Bk::<B, T>::attestation_relation(params, vk, &attestation.show, &foreign, &x_q)
@@ -1096,7 +1103,7 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     for proof in simulated::<B, T>(&false_statement, ProofKind::Attestation, &mut rng) {
         assert!(!fiat_shamir::verify(&false_statement, &ctx, &proof));
         let forged = Attestation {
-            tag: foreign,
+            tag: WireElement(foreign),
             show: attestation.show.clone(),
             proof,
         };
@@ -1106,7 +1113,7 @@ fn simulator<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         );
     }
 
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id, &x0)
+    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id.0, &x0)
         .expect("R_iss");
     let ctx = pcreds
         .issuance_context(vk, &ssid, &message.attestations)
@@ -1210,7 +1217,13 @@ fn weak_fiat_shamir_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64
     let recipient = dep.register();
     let (pcreds, hvk) = (&dep.pcreds, &dep.hvk);
     let (params, vk) = (pcreds.params(), hvk.vk());
-    let parts = attestation_parts(pcreds, hvk, &dep.members[0], recipient.id(), &mut dep.rng);
+    let parts = attestation_parts(
+        pcreds,
+        hvk,
+        &dep.members[0],
+        &recipient.id().0,
+        &mut dep.rng,
+    );
     let ctx = pcreds.attestation_context(vk).expect("ctx");
     let mut adversary = StdRng::seed_from_u64(seed ^ ADVERSARY);
     let tape = seed ^ CHEATING_TAPE;
@@ -1225,7 +1238,7 @@ fn weak_fiat_shamir_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64
             &parts.relation,
             &parts.witness,
             &parts.x_q,
-            G1::rand(&mut adversary),
+            G1::uniform(&mut adversary),
             tape,
             |a| weak_challenge(&parts.relation, &ctx, a),
         );
@@ -1245,13 +1258,18 @@ fn weak_fiat_shamir_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64
             "false for the only key with a credential"
         );
         assert_eq!(
-            <Bk<B, T> as Backend>::check_tag(params, &forged, &parts.x_q, "t"),
+            <Bk<B, T> as Backend>::check_tag(
+                params,
+                &WireElement(forged),
+                &WireScalar(parts.x_q),
+                "t"
+            ),
             Ok(()),
             "an admissible tag"
         );
         assert!(!fiat_shamir::verify(&relation, &ctx, &proof));
         let attestation = Attestation {
-            tag: forged,
+            tag: WireElement(forged),
             show: parts.show.clone(),
             proof,
         };
@@ -1263,7 +1281,7 @@ fn weak_fiat_shamir_on_attestation<B: Algebra, T: Forge>(label: &[u8], seed: u64
         minted.push(forged);
     }
 
-    let tag_commitment = G1::rand(&mut adversary);
+    let tag_commitment = G1::uniform(&mut adversary);
     let mut tag = parts.tag;
     for round in 0..8 {
         let current = statement(&tag);
@@ -1303,13 +1321,13 @@ fn weak_fiat_shamir_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     let requester = dep.register();
     let ssid = dep.ssid();
     let (pcreds, hvk) = (&dep.pcreds, &dep.hvk);
-    let (params, vk, x0) = (pcreds.params(), hvk.vk(), *hvk.identifier_point());
+    let (params, vk, x0) = (pcreds.params(), hvk.vk(), hvk.identifier_point().0);
     let (message, state) = pcreds
         .request_credential(hvk, &requester, Vec::new(), &ssid, &mut dep.rng)
         .expect("request");
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id, &x0)
+    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id.0, &x0)
         .expect("R_iss");
-    let witness = [*requester.expose_key(), *state.expose_tape()];
+    let witness = [requester.expose_key().0, state.expose_tape().0];
     let ctx = pcreds.issuance_context(vk, &ssid, &[]).expect("ctx");
     let mut adversary = StdRng::seed_from_u64(seed ^ ADVERSARY);
 
@@ -1319,7 +1337,7 @@ fn weak_fiat_shamir_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
             &relation,
             &witness,
             &x0,
-            G1::rand(&mut adversary),
+            G1::uniform(&mut adversary),
             seed ^ CHEATING_TAPE,
             |a| weak_challenge(&relation, &ctx, a),
         );
@@ -1335,15 +1353,20 @@ fn weak_fiat_shamir_on_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
             weak_verify(&forged, &ctx, &proof),
             "the weak transform is broken"
         );
-        assert_ne!(forged_id, message.id);
+        assert_ne!(forged_id, message.id.0);
         assert!(!forged.is_satisfied_by(&witness));
         assert_eq!(
-            <Bk<B, T> as Backend>::check_tag(params, &forged_id, &x0, "id_Q"),
+            <Bk<B, T> as Backend>::check_tag(
+                params,
+                &WireElement(forged_id),
+                &WireScalar(x0),
+                "id_Q"
+            ),
             Ok(())
         );
         assert!(!fiat_shamir::verify(&forged, &ctx, &proof));
         let request = CredentialRequest {
-            id: forged_id,
+            id: WireElement(forged_id),
             attestations: Vec::new(),
             request: message.request.clone(),
             proof,
@@ -1398,16 +1421,16 @@ fn contexts_are_rebuilt_by_the_verifier<B: Algebra, T: Forge>(label: &[u8], seed
     let ssid = dep.ssid();
     let contact = b"member-0@example";
     let (pcreds, hvk, holder) = (&dep.pcreds, &dep.hvk, &dep.members[0]);
-    let (params, vk, x0) = (pcreds.params(), hvk.vk(), *hvk.identifier_point());
+    let (params, vk, x0) = (pcreds.params(), hvk.vk(), hvk.identifier_point().0);
     let mut rng = StdRng::seed_from_u64(seed ^ CONTEXTS);
     let m = b"posted";
     let digest = |ctx: [u8; 32]| ctx.to_vec();
 
     // π_id
-    let relation = Bk::<B, T>::identifier_relation(params, requester.id(), &x0).expect("R_Tag");
+    let relation = Bk::<B, T>::identifier_relation(params, &requester.id().0, &x0).expect("R_Tag");
     only_the_rebuilt_context(
         &relation,
-        &[*requester.expose_key()],
+        &[requester.expose_key().0],
         &pcreds.identifier_context(&ssid, contact),
         &[
             Vec::new(),
@@ -1429,7 +1452,7 @@ fn contexts_are_rebuilt_by_the_verifier<B: Algebra, T: Forge>(label: &[u8], seed
     );
 
     // π_att
-    let parts = attestation_parts(pcreds, hvk, holder, requester.id(), &mut rng);
+    let parts = attestation_parts(pcreds, hvk, holder, &requester.id().0, &mut rng);
     only_the_rebuilt_context(
         &parts.relation,
         &parts.witness,
@@ -1443,7 +1466,7 @@ fn contexts_are_rebuilt_by_the_verifier<B: Algebra, T: Forge>(label: &[u8], seed
         &mut rng,
         |proof| {
             let attestation = Attestation {
-                tag: parts.tag,
+                tag: WireElement(parts.tag),
                 show: parts.show.clone(),
                 proof,
             };
@@ -1456,11 +1479,11 @@ fn contexts_are_rebuilt_by_the_verifier<B: Algebra, T: Forge>(label: &[u8], seed
     let (message, state) = pcreds
         .request_credential(hvk, &requester, attestations.clone(), &ssid, &mut rng)
         .expect("request");
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id, &x0)
+    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id.0, &x0)
         .expect("R_iss");
     only_the_rebuilt_context(
         &relation,
-        &[*requester.expose_key(), *state.expose_tape()],
+        &[requester.expose_key().0, state.expose_tape().0],
         &pcreds
             .issuance_context(vk, &ssid, &attestations)
             .expect("ctx"),
@@ -1563,7 +1586,7 @@ fn binding_of_statements<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         .expect("hvk ∈ V_pp");
     let (pcreds, hvk, holder) = (&dep.pcreds, &dep.hvk, &dep.members[0]);
     let (params, vk, vk2) = (pcreds.params(), hvk.vk(), hvk2.vk());
-    let x0 = *hvk.identifier_point();
+    let x0 = hvk.identifier_point().0;
     let under_another_key = if B::SHOW_CHECK_MENTIONS_VK {
         Error::InvalidCredential
     } else {
@@ -1604,17 +1627,20 @@ fn binding_of_statements<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         Err(under_another_key.clone()),
         "another helper key"
     );
-    let x_q = pcreds.recipient_point(vk, requester.id()).expect("H_req");
+    let x_q = pcreds.recipient_point(vk, requester.id()).expect("H_req").0;
     assert_ne!(
-        pcreds.recipient_point(vk2, requester.id()).expect("H_req"),
+        pcreds
+            .recipient_point(vk2, requester.id())
+            .expect("H_req")
+            .0,
         x_q,
         "x_Q depends on hvk"
     );
     let relation =
-        Bk::<B, T>::attestation_relation(params, vk, &attestation.show, &attestation.tag, &x_q)
+        Bk::<B, T>::attestation_relation(params, vk, &attestation.show, &attestation.tag.0, &x_q)
             .expect("R_att");
     let relation2 =
-        Bk::<B, T>::attestation_relation(params, vk2, &attestation.show, &attestation.tag, &x_q)
+        Bk::<B, T>::attestation_relation(params, vk2, &attestation.show, &attestation.tag.0, &x_q)
             .expect("R_att");
     assert_key_binding::<B>(
         &relation,
@@ -1685,10 +1711,11 @@ fn binding_of_statements<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
         Some(Error::InvalidProof),
         "another helper key"
     );
-    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id, &x0)
+    let relation = Bk::<B, T>::issuance_relation(params, vk, &message.request, &message.id.0, &x0)
         .expect("R_iss");
-    let relation2 = Bk::<B, T>::issuance_relation(params, vk2, &message.request, &message.id, &x0)
-        .expect("R_iss");
+    let relation2 =
+        Bk::<B, T>::issuance_relation(params, vk2, &message.request, &message.id.0, &x0)
+            .expect("R_iss");
     assert_key_binding::<B>(
         &relation,
         &relation2,
@@ -1777,11 +1804,11 @@ fn ps_possession_proof_is_malleable_under_the_issuing_key() {
     let mut rng = StdRng::seed_from_u64(0x5c0c_0001);
     let pcreds = Protocol::<Bk<PS, DDH>>::setup(label).expect("Setup");
     let (x, y) = (nonzero(&mut rng), nonzero(&mut rng));
-    let g2 = G2::generator();
+    let g2 = G2::GENERATOR;
     let vk = PSVerificationKey::<E> {
         x2: g2 * x,
         y2: g2 * y,
-        y1: G1::generator() * y,
+        y1: G1::GENERATOR * y,
     };
     let mut helper = helper_with_key(&pcreds, &vk, x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
@@ -1812,7 +1839,7 @@ fn ps_possession_proof_is_malleable_under_the_issuing_key() {
         "mauled π_prove"
     );
     let wrong = MembershipProof {
-        proof: maul(&membership.proof, y + Fr::one()),
+        proof: maul(&membership.proof, y + Fr::ONE),
         ..membership.clone()
     };
     assert_eq!(
@@ -1859,7 +1886,7 @@ fn bbs_possession_proof_is_malleable_under_the_issuing_key() {
     let mut rng = StdRng::seed_from_u64(0x5c0c_0002);
     let pcreds = Protocol::<Bk<BBS, DDH>>::setup(label).expect("Setup");
     let x = nonzero(&mut rng);
-    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::generator() * x), x);
+    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::GENERATOR * x), x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
     let holder = issue_roots(&pcreds, &mut helper, &hvk, 1, &mut rng)
         .pop()
@@ -1888,7 +1915,7 @@ fn bbs_possession_proof_is_malleable_under_the_issuing_key() {
         "mauled π_prove"
     );
     let wrong = MembershipProof {
-        proof: maul(&membership.proof, x + Fr::one()),
+        proof: maul(&membership.proof, x + Fr::ONE),
         ..membership.clone()
     };
     assert_eq!(
@@ -1951,14 +1978,14 @@ fn recipient_scoped_linkability<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     assert_ne!(first.tag, from_second_source.tag, "another source");
 
     let (x0, x_q1, x_q2) = (
-        *hvk.identifier_point(),
-        pcreds.recipient_point(vk, q1.id()).expect("H_req"),
-        pcreds.recipient_point(vk, q2.id()).expect("H_req"),
+        hvk.identifier_point().0,
+        pcreds.recipient_point(vk, q1.id()).expect("H_req").0,
+        pcreds.recipient_point(vk, q2.id()).expect("H_req").0,
     );
     assert!(x_q1 != x0 && x_q2 != x0 && x_q1 != x_q2);
-    let source_key = dep.members[0].user.expose_key();
-    assert_eq!(params.tag.eval(source_key, &x_q1), Some(first.tag));
-    assert_eq!(params.tag.eval(source_key, &x_q2), Some(to_q2.tag));
+    let source_key = &dep.members[0].user.expose_key().0;
+    assert_eq!(params.tag.eval(source_key, &x_q1), Some(first.tag.0));
+    assert_eq!(params.tag.eval(source_key, &x_q2), Some(to_q2.tag.0));
     for attestation in [&first, &to_q2, &from_second_source] {
         for member in &dep.members {
             assert_ne!(attestation.tag, *member.user.id());
@@ -1977,9 +2004,9 @@ every_pair!(recipient_scoped_linkability, 0x5c0d_0000);
 fn attestation_mutants<B: BaseTest, T: ProtocolTag<G1> + 'static>(
     attestation: &Attestation<Bk<B, T>>,
 ) -> Vec<Attestation<Bk<B, T>>> {
-    let g = G1::generator();
+    let g = G1::GENERATOR;
     let mut mutants = vec![Attestation {
-        tag: attestation.tag + g,
+        tag: WireElement(attestation.tag.0 + g),
         ..attestation.clone()
     }];
     for show in B::show_variants(&attestation.show, g) {
@@ -1989,11 +2016,11 @@ fn attestation_mutants<B: BaseTest, T: ProtocolTag<G1> + 'static>(
         });
     }
     let mut changed = attestation.clone();
-    changed.proof.challenge += Fr::one();
+    changed.proof.challenge += Fr::ONE;
     mutants.push(changed);
     for r in 0..attestation.proof.responses.len() {
         let mut changed = attestation.clone();
-        changed.proof.responses[r] += Fr::one();
+        changed.proof.responses[r] += Fr::ONE;
         mutants.push(changed);
     }
     mutants
@@ -2024,9 +2051,9 @@ fn proof_gated_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     assert!(evaluated.is_valid());
     assert_eq!(evaluated.tags().len(), K);
 
-    let g = G1::generator();
+    let g = G1::GENERATOR;
     let mut mutants = vec![CredentialRequest {
-        id: message.id + g,
+        id: WireElement(message.id.0 + g),
         ..message.clone()
     }];
     for j in 0..K {
@@ -2040,11 +2067,11 @@ fn proof_gated_issuance<B: Algebra, T: Forge>(label: &[u8], seed: u64) {
     mutant.request = G1Request(message.request.0 + g);
     mutants.push(mutant);
     let mut mutant = message.clone();
-    mutant.proof.challenge += Fr::one();
+    mutant.proof.challenge += Fr::ONE;
     mutants.push(mutant);
     for r in 0..message.proof.responses.len() {
         let mut mutant = message.clone();
-        mutant.proof.responses[r] += Fr::one();
+        mutant.proof.responses[r] += Fr::ONE;
         mutants.push(mutant);
     }
     let mut mutant = message.clone();
@@ -2139,7 +2166,7 @@ fn helper_with_key<B: Algebra, T: Forge>(
         .serialize_compressed(&mut bytes)
         .expect("digest");
     vk.serialize_compressed(&mut bytes).expect("vk");
-    x.serialize_compressed(&mut bytes).expect("sk");
+    bytes.extend(x.to_le_vec());
     pcreds
         .restore_helper(
             &bytes,
@@ -2183,7 +2210,7 @@ fn issue_roots<B: Algebra, T: Forge>(
             let Reply::PreCredential(pre) = reply else {
                 panic!("a root admission issues");
             };
-            let tau = *state.expose_tape();
+            let tau = state.expose_tape().0;
             let cred = pcreds.unblind(hvk, &user, &pre, state).expect("Unblind");
             Issued {
                 user,
@@ -2258,11 +2285,11 @@ fn honest_shows<B: Algebra, T: Forge>(
 /// The helper's scalars for one record, for the two-term tests: `±1`, and `±k`, `±k⁻¹` for every
 /// named `k`.
 fn helper_scalars(named: &[(&str, Fr)]) -> Vec<(String, Fr)> {
-    let mut scalars = vec![("1".to_owned(), Fr::one()), ("−1".to_owned(), -Fr::one())];
+    let mut scalars = vec![("1".to_owned(), Fr::ONE), ("−1".to_owned(), -Fr::ONE)];
     for (name, k) in named {
         scalars.push(((*name).to_owned(), *k));
         scalars.push((format!("−{name}"), -*k));
-        if let Some(inverse) = k.inverse() {
+        if let Some(inverse) = Option::<Fr>::from(k.invert()) {
             scalars.push((format!("{name}⁻¹"), inverse));
             scalars.push((format!("−{name}⁻¹"), -inverse));
         }
@@ -2328,7 +2355,7 @@ const BBS_ALWAYS: [&str; 2] = ["B̄ = x·Ā", "Ā = x⁻¹·B̄"];
 /// is an event of probability `1/(p−1)` (`k ≠ 0`); a test between `U` and `x·U` holds iff `k = x`
 /// (resp. `k = x⁻¹`), the same answer for every show that passes the public check.
 fn bbs_battery(show: &BBSShow<E>, record: &BbsRecord, x: Fr, x_tilde: G2) -> Vec<(String, bool)> {
-    let g2 = G2::generator();
+    let g2 = G2::GENERATOR;
     let mut tests = vec![
         (
             "e(Ā, X̃·g̃^e_i) = e(D, g̃)".to_owned(),
@@ -2474,7 +2501,7 @@ fn a7_bbs_records_do_not_single_out_the_source() {
     let mut rng = StdRng::seed_from_u64(0x5c0f_0001);
     let pcreds = Protocol::<Bk<BBS, DDH>>::setup(label).expect("Setup");
     let x = nonzero(&mut rng);
-    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::generator() * x), x);
+    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::GENERATOR * x), x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
     let x_tilde = hvk.vk().0;
     let issued = issue_roots(&pcreds, &mut helper, &hvk, N, &mut rng);
@@ -2506,7 +2533,7 @@ fn a7_bbs_records_do_not_single_out_the_source() {
 
     let source = N / 2;
     let (usk, cred) = (
-        *issued[source].user.expose_key(),
+        issued[source].user.expose_key().0,
         issued[source].cred.as_inner(),
     );
     let pp = &pcreds.params().base;
@@ -2515,7 +2542,7 @@ fn a7_bbs_records_do_not_single_out_the_source() {
     let controls: [(&str, Fr, Fr, &[&str]); 4] = [
         (
             "r_1 = 1",
-            Fr::one(),
+            Fr::ONE,
             r,
             &[
                 "e(Ā, X̃·g̃^e_i) = e(D, g̃)",
@@ -2524,17 +2551,17 @@ fn a7_bbs_records_do_not_single_out_the_source() {
                 "Ā = (x+e_i)⁻¹·D",
             ],
         ),
-        ("r_2 = 1", r, Fr::one(), &["C_i = 1·D"]),
+        ("r_2 = 1", r, Fr::ONE, &["C_i = 1·D"]),
         (
             "r_1·r_2 = 1",
             r,
-            r.inverse().expect("r ≠ 0"),
+            r.invert().expect("r ≠ 0"),
             &["A_i = 1·Ā", "C_i = (x+e_i)·Ā"],
         ),
         (
             "no re-randomization",
-            Fr::one(),
-            Fr::one(),
+            Fr::ONE,
+            Fr::ONE,
             &["A_i = 1·Ā", "C_i = 1·D", "D = (x+e_i)·Ā", "D − B̄ = e_i·Ā"],
         ),
     ];
@@ -2547,7 +2574,7 @@ fn a7_bbs_records_do_not_single_out_the_source() {
             &usk,
             &show,
             &witness,
-            recipient.id(),
+            &recipient.id().0,
             &mut rng,
         );
         accepted_membership_proof(&pcreds, &hvk, &show, &witness, b"post", &mut rng);
@@ -2573,7 +2600,7 @@ fn a7_bbs_every_issued_credential_explains_every_show() {
     const N: usize = 6;
     let label = b"pcreds-snd/a7/bbs-known-exponents";
     let mut rng = StdRng::seed_from_u64(0x5c0f_0002);
-    let g = G1::generator();
+    let g = G1::GENERATOR;
     let (a0, au, ar) = (nonzero(&mut rng), nonzero(&mut rng), nonzero(&mut rng));
     let params = PairingParams::<E, BBS, DDH> {
         base: BBSParams {
@@ -2585,14 +2612,14 @@ fn a7_bbs_every_issued_credential_explains_every_show() {
     };
     let pcreds = Protocol::<Bk<BBS, DDH>>::setup_with_params(label, params).expect("Setup");
     let x = nonzero(&mut rng);
-    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::generator() * x), x);
+    let mut helper = helper_with_key(&pcreds, &BBSVerificationKey(G2::GENERATOR * x), x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
     let issued = issue_roots(&pcreds, &mut helper, &hvk, N, &mut rng);
     let pp = &pcreds.params().base;
     let log_c = |issuance: &Issued<BBS, DDH>| {
-        a0 + au * issuance.user.expose_key() + ar * issuance.cred.as_inner().rho
+        a0 + au * issuance.user.expose_key().0 + ar * issuance.cred.as_inner().rho
     };
-    let inverse = |value: Fr| value.inverse().expect("nonzero");
+    let inverse = |value: Fr| value.invert().expect("nonzero");
     for issuance in &issued {
         assert_eq!(issuance.cred.as_inner().rho, issuance.tau, "ρ = τ");
         assert_eq!(g * log_c(issuance), issuance.request.0, "log C");
@@ -2606,7 +2633,7 @@ fn a7_bbs_every_issued_credential_explains_every_show() {
     let recipient = pcreds.register(&hvk, &mut rng).expect("Register");
     let mut explained = 0;
     for p in [0, N - 1] {
-        let (usk, cred) = (*issued[p].user.expose_key(), issued[p].cred.as_inner());
+        let (usk, cred) = (issued[p].user.expose_key().0, issued[p].cred.as_inner());
         for in_attestation in [true, false] {
             let (show, omega) = BBS::rerand(pp, hvk.vk(), &usk, cred, &mut rng);
             let witness = possession_witness::<BBS>(usk, cred, &omega);
@@ -2617,7 +2644,7 @@ fn a7_bbs_every_issued_credential_explains_every_show() {
                     &usk,
                     &show,
                     &witness,
-                    recipient.id(),
+                    &recipient.id().0,
                     &mut rng,
                 );
             } else {
@@ -2630,10 +2657,10 @@ fn a7_bbs_every_issued_credential_explains_every_show() {
             for (j, candidate) in issued.iter().enumerate() {
                 let r2_j = d * inverse(log_c(candidate));
                 let r1_j = a * (x + candidate.cred.as_inner().e) * inverse(d);
-                assert!(!r1_j.is_zero() && !r2_j.is_zero());
+                assert!(!bool::from(r1_j.is_zero()) && !bool::from(r2_j.is_zero()));
                 let rebuilt = bbs_rerand(
                     pp,
-                    candidate.user.expose_key(),
+                    &candidate.user.expose_key().0,
                     candidate.cred.as_inner(),
                     r1_j,
                     r2_j,
@@ -2665,11 +2692,11 @@ fn a7_ps_records_do_not_single_out_the_source() {
     let mut rng = StdRng::seed_from_u64(0x5c0f_0003);
     let pcreds = Protocol::<Bk<PS, DDH>>::setup(label).expect("Setup");
     let (x, y) = (nonzero(&mut rng), nonzero(&mut rng));
-    let g2 = G2::generator();
+    let g2 = G2::GENERATOR;
     let vk = PSVerificationKey::<E> {
         x2: g2 * x,
         y2: g2 * y,
-        y1: G1::generator() * y,
+        y1: G1::GENERATOR * y,
     };
     let mut helper = helper_with_key(&pcreds, &vk, x);
     let hvk = pcreds.helper_key(helper.key().vk()).expect("hvk ∈ V_pp");
@@ -2701,10 +2728,10 @@ fn a7_ps_records_do_not_single_out_the_source() {
 
     let source = N / 2;
     let holder = &issued[source];
-    let (usk, cred) = (*holder.user.expose_key(), holder.cred.as_inner());
+    let (usk, cred) = (holder.user.expose_key().0, holder.cred.as_inner());
     let recipient = pcreds.register(&hvk, &mut rng).expect("Register");
     let controls: [(&str, Fr, &[&str]); 2] = [
-        ("r = 1", Fr::rand(&mut rng), &["σ̂₁_i = 1·σ'₁"]),
+        ("r = 1", Fr::uniform(&mut rng), &["σ̂₁_i = 1·σ'₁"]),
         (
             "r = 1, t = τ",
             holder.tau,
@@ -2712,7 +2739,7 @@ fn a7_ps_records_do_not_single_out_the_source() {
         ),
     ];
     for (what, t, identifying) in controls {
-        let show = ps_rerand(cred, Fr::one(), t);
+        let show = ps_rerand(cred, Fr::ONE, t);
         if t == holder.tau {
             assert_eq!(show, holder.pre, "the pre-credential is a valid show");
         }
@@ -2723,7 +2750,7 @@ fn a7_ps_records_do_not_single_out_the_source() {
             &usk,
             &show,
             &witness,
-            recipient.id(),
+            &recipient.id().0,
             &mut rng,
         );
         accepted_membership_proof(&pcreds, &hvk, &show, &witness, b"post", &mut rng);

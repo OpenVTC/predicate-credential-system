@@ -7,8 +7,8 @@
 //! `Σ-PS` with `Tag_DDH`:
 //!
 //! ```
-//! use ark_bls12_381::{Bls12_381, G1Projective};
 //! use predicate_credential_system::{
+//!     curve::{Bls12_381, G1Projective},
 //!     hash::bls12_381::G1Hasher,
 //!     kiprf::DDH,
 //!     pcreds::pairing::{PS, PairingProtocol},
@@ -43,19 +43,18 @@
 //! draft's, under its ciphersuite `sigma-proofs_Shake128_BLS12381`. The relations of `Σ-PS` with
 //! its `G_T` clause (`π_att`, `π_prove`) use the pairing extension of [`crate::sigma::relation`].
 //!
-//! The proofs are plain Fiat–Shamir proofs; the paper's theorem assumes an online
-//! simulation-extractable NIZK, which this crate does not implement (crate docs,
-//! "Limitations").
+//! The proofs are plain Fiat–Shamir proofs. The paper's theorem assumes a straight-line weak
+//! simulation-extractable NIZK, and the paper proves that these proofs meet its extraction
+//! requirement in the algebraic group model with random oracles, under the conditions of its
+//! Appendix A, "Straight-line extraction in the AGM" (crate docs, "Limitations").
 
 pub mod base;
 pub mod ietf;
 
 use core::{fmt, marker::PhantomData};
 
-use ark_ec::pairing::Pairing;
-use ark_ff::UniformRand;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Read, Valid, Write};
-use ark_std::rand::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, RngCore};
 use zeroize::Zeroize;
 
 pub use self::base::{
@@ -67,6 +66,7 @@ use super::{
     backend::{AttestationStatement, Backend, IssuanceStatement, Leaf, ProofKind},
 };
 use crate::{
+    curve::{Pairing, ScalarField, WireElement, WireScalar},
     error::Error,
     hash::Transcript,
     kiprf::ProtocolTag,
@@ -83,8 +83,9 @@ pub type PairingProtocol<E, B, T> = Protocol<PairingBackend<E, B, T>>;
 pub const MAX_LEAF_BYTES: usize = 4096;
 
 /// Re-validation of a value that comes from another party: every group element in it is on its
-/// curve and in the prime-order subgroup (`ark_serialize::Valid::check`, which is what validated
-/// decoding runs). `what` names the argument in the error.
+/// curve and in the prime-order subgroup (`ark_serialize::Valid::check`, which runs
+/// [`crate::curve::PrimeGroup::is_valid`] on every element). `what` names the argument in the
+/// error.
 fn validate<V: Valid + ?Sized>(value: &V, what: &'static str) -> Result<(), Error> {
     value.check().map_err(|_| Error::InvalidGroupElement(what))
 }
@@ -169,7 +170,7 @@ where
     pub fn identifier_relation(
         params: &PairingParams<E, B, T>,
         tag: &E::G1,
-        point: &E::ScalarField,
+        point: &E::Scalar,
     ) -> Result<PairingRelation<E>, Error> {
         let mut relation = PairingRelation::new();
         let usk = relation.alloc_scalar();
@@ -191,7 +192,7 @@ where
         vk: &B::VerificationKey,
         show: &B::Show,
         tag: &E::G1,
-        point: &E::ScalarField,
+        point: &E::Scalar,
     ) -> Result<PairingRelation<E>, Error> {
         let mut relation = PairingRelation::new();
         let usk = relation.alloc_scalar();
@@ -214,7 +215,7 @@ where
         vk: &B::VerificationKey,
         request: &B::Request,
         id: &E::G1,
-        x0: &E::ScalarField,
+        x0: &E::Scalar,
     ) -> Result<PairingRelation<E>, Error> {
         let mut relation = PairingRelation::new();
         let usk = relation.alloc_scalar();
@@ -246,10 +247,10 @@ where
     /// The witness `(usk, ω)` of `R_att` and `R_Possess`, in the variable order of their
     /// relations, in a buffer that is wiped on drop.
     fn possession_witness(
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         cred: &B::Credential,
         omega: &B::ShowWitness,
-    ) -> Witness<E::ScalarField> {
+    ) -> Witness<E::Scalar> {
         let mut witness = Witness::with_capacity(1 + B::POSSESSION_VARIABLES);
         witness.push(*usk);
         B::possession_witness(cred, omega, &mut witness);
@@ -260,7 +261,7 @@ where
     fn verified(
         relation: &PairingRelation<E>,
         ctx: &[u8],
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
     ) -> Result<(), Error> {
         if fiat_shamir::verify(relation, ctx, proof) {
             Ok(())
@@ -277,17 +278,17 @@ where
     T: ProtocolTag<E::G1> + 'static,
 {
     type Params = PairingParams<E, B, T>;
-    type UserKey = E::ScalarField;
-    type Point = E::ScalarField;
-    type Tag = E::G1;
+    type UserKey = WireScalar<E::Scalar>;
+    type Point = WireScalar<E::Scalar>;
+    type Tag = WireElement<E::G1>;
     type VerificationKey = B::VerificationKey;
     type SigningKey = B::SigningKey;
     type Request = B::Request;
-    type IssuanceTape = E::ScalarField;
+    type IssuanceTape = WireScalar<E::Scalar>;
     type PreCredential = B::PreCredential;
     type Credential = B::Credential;
     type Show = B::Show;
-    type Proof = FSProof<E::ScalarField>;
+    type Proof = FSProof<E::Scalar>;
 
     fn name() -> String {
         format!("{}+{}", B::NAME, T::NAME)
@@ -315,35 +316,35 @@ where
 
     /// `x_0 = H_id(⟨hvk⟩)`: the transcript's output in `Z_p` (its oracle suffix `/PCREDS-HID`
     /// separates it from `H_req`).
-    fn identifier_point(_params: &Self::Params, transcript: &Transcript) -> E::ScalarField {
-        transcript.challenge_scalar()
+    fn identifier_point(_params: &Self::Params, transcript: &Transcript) -> Self::Point {
+        WireScalar(transcript.challenge_scalar())
     }
 
     /// `x_Q = H_req(⟨pp, hvk, id_Q, j_Q⟩)`: the transcript's output in `Z_p` (oracle suffix
     /// `/PCREDS-HREQ`).
-    fn request_point(_params: &Self::Params, transcript: &Transcript) -> E::ScalarField {
-        transcript.challenge_scalar()
+    fn request_point(_params: &Self::Params, transcript: &Transcript) -> Self::Point {
+        WireScalar(transcript.challenge_scalar())
     }
 
     fn tag_keygen<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
         rng: &mut R,
-    ) -> E::ScalarField {
-        params.tag.keygen(rng)
+    ) -> Self::UserKey {
+        WireScalar(params.tag.keygen(rng))
     }
 
-    fn tag(params: &Self::Params, usk: &E::ScalarField, point: &E::ScalarField) -> Option<E::G1> {
-        params.tag.eval(usk, point)
+    fn tag(params: &Self::Params, usk: &Self::UserKey, point: &Self::Point) -> Option<Self::Tag> {
+        params.tag.eval(&usk.0, &point.0).map(WireElement)
     }
 
     fn check_tag(
         params: &Self::Params,
-        tag: &E::G1,
-        point: &E::ScalarField,
+        tag: &Self::Tag,
+        point: &Self::Point,
         what: &'static str,
     ) -> Result<(), Error> {
         validate(tag, what)?;
-        if params.tag.valid_tag(tag, point) {
+        if params.tag.valid_tag(&tag.0, &point.0) {
             Ok(())
         } else {
             Err(Error::InvalidTag)
@@ -377,13 +378,13 @@ where
     fn prepare_issue<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
         vk: &B::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &Self::UserKey,
         rng: &mut R,
-    ) -> Result<(B::Request, E::ScalarField), Error> {
+    ) -> Result<(B::Request, Self::IssuanceTape), Error> {
         // One sample: "If Ĉ = ⊥, output (CredentialRequestFailed, ssid) and stop this call".
-        let mut tau = E::ScalarField::rand(rng);
+        let mut tau = WireScalar(E::Scalar::uniform(rng));
         // A request that the verifier of R_iss would refuse is refused here as well.
-        match B::prepare_issue(&params.base, vk, usk, &tau) {
+        match B::prepare_issue(&params.base, vk, &usk.0, &tau.0) {
             Some(request) if B::issuance_public_check(&params.base, vk, &request) => {
                 Ok((request, tau))
             }
@@ -406,14 +407,14 @@ where
     fn unblind(
         params: &Self::Params,
         vk: &B::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &Self::UserKey,
         pre: &B::PreCredential,
-        tau: &E::ScalarField,
+        tau: &Self::IssuanceTape,
     ) -> Result<B::Credential, Error> {
         validate(pre, "σ̂")?;
         let mut cred =
-            B::unblind(&params.base, vk, usk, pre, tau).ok_or(Error::InvalidPreCredential)?;
-        if B::UNBLIND_VERIFIES || B::verify(&params.base, vk, usk, &cred) {
+            B::unblind(&params.base, vk, &usk.0, pre, &tau.0).ok_or(Error::InvalidPreCredential)?;
+        if B::UNBLIND_VERIFIES || B::verify(&params.base, vk, &usk.0, &cred) {
             Ok(cred)
         } else {
             cred.zeroize();
@@ -424,57 +425,57 @@ where
     fn verify(
         params: &Self::Params,
         vk: &B::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &Self::UserKey,
         cred: &B::Credential,
     ) -> bool {
-        B::verify(&params.base, vk, usk, cred)
+        B::verify(&params.base, vk, &usk.0, cred)
     }
 
     fn prove_tag<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
-        tag: &E::G1,
-        point: &E::ScalarField,
-        usk: &E::ScalarField,
+        tag: &Self::Tag,
+        point: &Self::Point,
+        usk: &Self::UserKey,
         ctx: &[u8],
         rng: &mut R,
-    ) -> Result<FSProof<E::ScalarField>, Error> {
-        if !params.tag.valid_tag(tag, point) {
+    ) -> Result<FSProof<E::Scalar>, Error> {
+        if !params.tag.valid_tag(&tag.0, &point.0) {
             return Err(Error::InvalidTag);
         }
-        let relation = Self::identifier_relation(params, tag, point)?;
+        let relation = Self::identifier_relation(params, &tag.0, &point.0)?;
         let mut witness = Witness::with_capacity(1);
-        witness.push(*usk);
+        witness.push(usk.0);
         fiat_shamir::prove(&relation, &witness, ctx, rng)
     }
 
     fn check_tag_proof(
         params: &Self::Params,
-        tag: &E::G1,
-        point: &E::ScalarField,
+        tag: &Self::Tag,
+        point: &Self::Point,
         ctx: &[u8],
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
     ) -> Result<(), Error> {
-        let relation = Self::identifier_relation(params, tag, point)?;
+        let relation = Self::identifier_relation(params, &tag.0, &point.0)?;
         Self::verified(&relation, ctx, proof)
     }
 
     fn prove_attestation<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
         statement: &AttestationStatement<'_, Self>,
-        usk: &E::ScalarField,
+        usk: &Self::UserKey,
         cred: &B::Credential,
         ctx: &[u8],
         rng: &mut R,
-    ) -> Result<(B::Show, FSProof<E::ScalarField>), Error> {
-        let (show, omega) = B::rerand(&params.base, statement.vk, usk, cred, rng);
+    ) -> Result<(B::Show, FSProof<E::Scalar>), Error> {
+        let (show, omega) = B::rerand(&params.base, statement.vk, &usk.0, cred, rng);
         let relation = Self::attestation_relation(
             params,
             statement.vk,
             &show,
-            statement.tag,
-            statement.point,
+            &statement.tag.0,
+            &statement.point.0,
         )?;
-        let witness = Self::possession_witness(usk, cred, &omega);
+        let witness = Self::possession_witness(&usk.0, cred, &omega);
         let proof = fiat_shamir::prove(&relation, &witness, ctx, rng)?;
         Ok((show, proof))
     }
@@ -484,35 +485,40 @@ where
         statement: &AttestationStatement<'_, Self>,
         show: &B::Show,
         ctx: &[u8],
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
     ) -> Result<(), Error> {
         validate(show, "σ*")?;
         if !B::possession_public_check(&params.base, statement.vk, show) {
             return Err(Error::InvalidCredential);
         }
-        let relation =
-            Self::attestation_relation(params, statement.vk, show, statement.tag, statement.point)?;
+        let relation = Self::attestation_relation(
+            params,
+            statement.vk,
+            show,
+            &statement.tag.0,
+            &statement.point.0,
+        )?;
         Self::verified(&relation, ctx, proof)
     }
 
     fn prove_issuance<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
         statement: &IssuanceStatement<'_, Self>,
-        usk: &E::ScalarField,
-        tau: &E::ScalarField,
+        usk: &Self::UserKey,
+        tau: &Self::IssuanceTape,
         ctx: &[u8],
         rng: &mut R,
-    ) -> Result<FSProof<E::ScalarField>, Error> {
+    ) -> Result<FSProof<E::Scalar>, Error> {
         let relation = Self::issuance_relation(
             params,
             statement.vk,
             statement.request,
-            statement.id,
-            statement.x0,
+            &statement.id.0,
+            &statement.x0.0,
         )?;
         let mut witness = Witness::with_capacity(1 + B::ISSUANCE_VARIABLES);
-        witness.push(*usk);
-        B::issuance_witness(tau, &mut witness);
+        witness.push(usk.0);
+        B::issuance_witness(&tau.0, &mut witness);
         fiat_shamir::prove(&relation, &witness, ctx, rng)
     }
 
@@ -520,7 +526,7 @@ where
         params: &Self::Params,
         statement: &IssuanceStatement<'_, Self>,
         ctx: &[u8],
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
     ) -> Result<(), Error> {
         validate(statement.request, "Ĉ")?;
         if !B::issuance_public_check(&params.base, statement.vk, statement.request) {
@@ -530,8 +536,8 @@ where
             params,
             statement.vk,
             statement.request,
-            statement.id,
-            statement.x0,
+            &statement.id.0,
+            &statement.x0.0,
         )?;
         Self::verified(&relation, ctx, proof)
     }
@@ -539,14 +545,14 @@ where
     fn prove_possession<R: RngCore + CryptoRng + ?Sized>(
         params: &Self::Params,
         vk: &B::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &Self::UserKey,
         cred: &B::Credential,
         ctx: &[u8],
         rng: &mut R,
-    ) -> Result<(B::Show, FSProof<E::ScalarField>), Error> {
-        let (show, omega) = B::rerand(&params.base, vk, usk, cred, rng);
+    ) -> Result<(B::Show, FSProof<E::Scalar>), Error> {
+        let (show, omega) = B::rerand(&params.base, vk, &usk.0, cred, rng);
         let relation = Self::possession_relation(params, vk, &show)?;
-        let witness = Self::possession_witness(usk, cred, &omega);
+        let witness = Self::possession_witness(&usk.0, cred, &omega);
         let proof = fiat_shamir::prove(&relation, &witness, ctx, rng)?;
         Ok((show, proof))
     }
@@ -556,7 +562,7 @@ where
         vk: &B::VerificationKey,
         show: &B::Show,
         ctx: &[u8],
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
     ) -> Result<(), Error> {
         validate(show, "σ*")?;
         if !B::possession_public_check(&params.base, vk, show) {
@@ -566,7 +572,7 @@ where
         Self::verified(&relation, ctx, proof)
     }
 
-    fn proof_compact_size(proof: &FSProof<E::ScalarField>) -> usize {
+    fn proof_compact_size(proof: &FSProof<E::Scalar>) -> usize {
         proof.compact_size()
     }
 
@@ -578,7 +584,7 @@ where
 
     fn serialize_proof_compact<W: Write>(
         kind: ProofKind,
-        proof: &FSProof<E::ScalarField>,
+        proof: &FSProof<E::Scalar>,
         writer: W,
     ) -> Result<(), Error> {
         let expected = Self::responses(kind);
@@ -594,7 +600,7 @@ where
     fn deserialize_proof_compact<R: Read>(
         kind: ProofKind,
         reader: R,
-    ) -> Result<FSProof<E::ScalarField>, Error> {
+    ) -> Result<FSProof<E::Scalar>, Error> {
         FSProof::deserialize_compact(reader, Self::responses(kind))
     }
 }

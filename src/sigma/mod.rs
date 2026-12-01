@@ -42,9 +42,11 @@
 //! # Example
 //!
 //! ```
-//! use ark_bls12_381::{Fr, G1Projective as G1};
-//! use ark_ec::PrimeGroup;
-//! use predicate_credential_system::sigma::{fiat_shamir, GroupRelation, LinearEquation};
+//! use group::Group;
+//! use predicate_credential_system::{
+//!     curve::{G1Projective as G1, Scalar as Fr},
+//!     sigma::{fiat_shamir, GroupRelation, LinearEquation},
+//! };
 //! use rand::{rngs::StdRng, SeedableRng};
 //!
 //! let mut rng = StdRng::seed_from_u64(7);

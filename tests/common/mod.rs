@@ -9,10 +9,11 @@
 #![allow(clippy::upper_case_acronyms)] // naming policy: see src/lib.rs
 #![allow(dead_code)]
 
-use ark_bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-use ark_ff::{UniformRand, Zero};
 use predicate_credential_system::{
     Error,
+    curve::{
+        Bls12_381, G1Projective, G2Projective, PrimeGroup, Scalar as Fr, ScalarField, WireElement,
+    },
     hash::bls12_381::G1Hasher,
     kiprf::{self, ProtocolTag},
     pcreds::{
@@ -55,15 +56,15 @@ impl BaseTest for PS {
 
     fn random_show(rng: &mut StdRng) -> PSPair<E> {
         PSPair {
-            s1: G1::rand(rng),
-            s2: G1::rand(rng),
+            s1: G1::uniform(rng),
+            s2: G1::uniform(rng),
         }
     }
 
     fn zero_show() -> PSPair<E> {
         PSPair {
-            s1: G1::zero(),
-            s2: G1::zero(),
+            s1: G1::IDENTITY,
+            s2: G1::IDENTITY,
         }
     }
 
@@ -86,17 +87,17 @@ impl BaseTest for BBS {
 
     fn random_show(rng: &mut StdRng) -> BBSShow<E> {
         BBSShow {
-            a_bar: G1::rand(rng),
-            b_bar: G1::rand(rng),
-            d: G1::rand(rng),
+            a_bar: G1::uniform(rng),
+            b_bar: G1::uniform(rng),
+            d: G1::uniform(rng),
         }
     }
 
     fn zero_show() -> BBSShow<E> {
         BBSShow {
-            a_bar: G1::zero(),
-            b_bar: G1::zero(),
-            d: G1::zero(),
+            a_bar: G1::IDENTITY,
+            b_bar: G1::IDENTITY,
+            d: G1::IDENTITY,
         }
     }
 
@@ -121,8 +122,8 @@ impl BaseTest for BBS {
 /// A uniformly random compact proof with `responses` responses (it verifies for nothing).
 pub fn random_proof(responses: usize, rng: &mut StdRng) -> FSProof<Fr> {
     FSProof {
-        challenge: Fr::rand(rng),
-        responses: (0..responses).map(|_| Fr::rand(rng)).collect(),
+        challenge: Fr::uniform(rng),
+        responses: (0..responses).map(|_| Fr::uniform(rng)).collect(),
     }
 }
 
@@ -131,7 +132,7 @@ pub fn random_attestation<B: BaseTest, T: ProtocolTag<G1> + 'static>(
     rng: &mut StdRng,
 ) -> Attestation<Bk<B, T>> {
     Attestation {
-        tag: G1::rand(rng),
+        tag: WireElement(G1::uniform(rng)),
         show: B::random_show(rng),
         proof: random_proof(1 + B::POSSESSION_VARIABLES, rng),
     }
@@ -143,9 +144,9 @@ pub fn random_request<B: BaseTest, T: ProtocolTag<G1> + 'static>(
     rng: &mut StdRng,
 ) -> CredentialRequest<Bk<B, T>> {
     CredentialRequest {
-        id: G1::rand(rng),
+        id: WireElement(G1::uniform(rng)),
         attestations: (0..k).map(|_| random_attestation::<B, T>(rng)).collect(),
-        request: G1Request(G1::rand(rng)),
+        request: G1Request(G1::uniform(rng)),
         proof: random_proof(1 + B::ISSUANCE_VARIABLES, rng),
     }
 }

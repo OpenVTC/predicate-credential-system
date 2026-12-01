@@ -12,14 +12,15 @@
 //!
 //! | Paper | Module |
 //! |---|---|
-//! | §3.1 random oracles, hash to group | [`hash`] |
-//! | §3.3 sigma protocols, generalized Schnorr, Fiat-Shamir | [`sigma`] |
-//! | §4.1 key-injective PRFs; §6.1 `Tag_DDH`, `Tag_DY` (and the short-key `Tag_LWR`) | [`kiprf`] |
-//! | §4.2 credential bases; §6.2.1–6.2.2 `Σ-PS`, `Σ-BBS` | [`pcreds::pairing::base`] |
-//! | §5.1 the ideal functionality `F_PCreds`; §5.2 the protocol `Π_PCreds` | [`pcreds`]: [`pcreds::Protocol`], generic over a [`pcreds::Backend`] |
-//! | §5.2 the relations `R_Tag`, `R_att`, `R_iss`, `R_Possess` and the proof contexts | [`pcreds::pairing::PairingBackend`], [`pcreds::Protocol::issuance_context`] and the other contexts |
-//! | §7.1 the sizes of attestations, requests and proofs | [`pcreds::codec`] (fixed-format encoding) |
-//! | §6.2.3 the post-quantum instantiation: `Σ-vSIS`, the short-key `Tag_LWR`, lattice proofs (feature `lattice`) | `pcreds::lattice` (`LatticeBackend`, `base`), `kiprf::lwr`, `lattice` |
+//! | random oracles `H_1` (§2.3), `H_id` and `H_req` (§4.2), hash to group (§5.1.1) | [`hash`] |
+//! | §2.3 sigma protocols, generalized Schnorr, Fiat-Shamir | [`sigma`] |
+//! | §3.1 key-injective PRFs; §5.1 `Tag_DDH`, `Tag_DY` (and the short-key `Tag_LWR`) | [`kiprf`] |
+//! | §3.2 credential bases; §5.2.1–5.2.2 `Σ-PS`, `Σ-BBS` | [`pcreds::pairing::base`] |
+//! | §4.1 the ideal functionality `F_PCreds`; §4.2 the protocol `Π_PCreds` | [`pcreds`]: [`pcreds::Protocol`], generic over a [`pcreds::Backend`] |
+//! | §4.2 the relations `R_Tag`, `R_att`, `R_iss`, `R_Possess` and the proof contexts | [`pcreds::pairing::PairingBackend`], [`pcreds::Protocol::issuance_context`] and the other contexts |
+//! | §6 the sizes of attestations, requests and proofs | [`pcreds::codec`] (fixed-format encoding) |
+//! | §5.2.3 the post-quantum instantiation: `Σ-vSIS`, the short-key `Tag_LWR` (§5.1.3), lattice proofs (feature `lattice`) | `pcreds::lattice` (`LatticeBackend`, `base`), `kiprf::lwr`, `lattice` |
+//! | §5.2.4 the UOV instantiation: `Σ-UOV`, `Tag_Hash` (§5.1.4), VOLE-in-the-head proofs (feature `uov`) | `pcreds::uov` (`UovBackend`, `base`), `kiprf::hash`, the workspace crates `uov` and `voleith` |
 //!
 //! Supporting modules: [`error`] (every `⊥` of the paper is an [`Error`]) and
 //! [`serialization`] (the byte encoding of protocol objects, and JSON forms with the feature
@@ -27,6 +28,9 @@
 //! re-exported as `jali`; with the feature `lattice`, the module `lattice` holds the shared
 //! foundations of the post-quantum instantiation (the parameter set, the ring types, the random
 //! oracles and Jali's embedded parameter and extraction sets), and `pcreds::lattice` its backend.
+//! With the feature `uov`, `pcreds::uov` is the backend of the UOV instantiation, on the crates
+//! `uov` (UOV signatures) and `voleith` (VOLE-in-the-head proofs) of this repository's
+//! workspace.
 //!
 //! ## Getting started
 //!
@@ -43,19 +47,28 @@
 //! The post-quantum instantiation is the second backend, `pcreds::lattice::LatticeBackend`
 //! (feature `lattice`): the lattice base `Σ-vSIS` with an NTRU trapdoor (the sibling crate
 //! `ntru-trapdoor`), the short-key LWR tag, and Jali proofs, under the same
-//! [`pcreds::Protocol`]. An attestation is a proof of about 88 KB that takes seconds (about 7 s
-//! to prove and 3.5 s to verify at one thread) and up to about 0.7 GB to prove or to verify.
+//! [`pcreds::Protocol`]. An attestation is a proof of 504.6 KB in the default, straight-line
+//! extractable build (90.5 KB with the feature `lattice-plain`) that takes about 0.6 s to make
+//! and 0.24 s to check at one thread on an Apple M4, with up to about 0.25 GB of memory.
+//!
+//! The UOV instantiation is the third backend, `pcreds::uov::UovBackend` (feature `uov`): the
+//! base `Σ-UOV`, a UOV signature (uov-Ip of the round-3 specification) on a SHAKE256
+//! commitment, the hash tag `Tag_Hash` and VOLE-in-the-head proofs, under the same
+//! [`pcreds::Protocol`]. An attestation is a proof of 33.7 KB in the variant `Small` (48.3 KB in
+//! `Fast`) that takes 22 ms to make and 13 ms to check (11 ms and 3.4 ms in `Fast`) on an
+//! Apple M4.
 //!
 //! ## Conventions
 //!
 //! * The paper writes groups multiplicatively (`g^x`); the code is additive (`g * x`). Doc
 //!   comments quote the paper's multiplicative formulas.
-//! * Pairing-based code is generic over `E: ark_ec::pairing::Pairing`. The modules that name
-//!   a concrete curve are [`hash::bls12_381`] (hash to curve), [`sigma::ciphersuite`] (the
-//!   ciphersuite identifiers of the groups of BLS12-381 in the Fiat-Shamir tag) and
+//! * Pairing-based code is generic over `E: curve::Pairing` and its groups over
+//!   [`curve::PrimeGroup`], traits on top of zkcrypto's `ff` and `group`. [`curve`] implements
+//!   them for BLS12-381 with `bls12_381_plus`, whose arithmetic is constant time. The other
+//!   modules that name the concrete curve are [`hash::bls12_381`] (hash to curve) and
 //!   [`pcreds::pairing::ietf`] (IETF BBS).
 //! * Randomized algorithms take an explicit `rng: &mut R` with
-//!   `R: RngCore + CryptoRng + ?Sized` (the traits of `ark_std::rand`, i.e. rand 0.8), so a
+//!   `R: RngCore + CryptoRng + ?Sized` (the traits of `rand_core` 0.6, i.e. rand 0.8), so a
 //!   trait object works as well as a concrete generator. There is no hidden system RNG.
 //! * `⊥` is `Err(`[`Error`]`)` (or `None` for a tag evaluation). Verifiers return `bool` (or a
 //!   `Result` naming the reason of a rejection, in the `check_*` methods) and do not panic on
@@ -83,10 +96,11 @@
 //! * **Research artifact.** Not audited; see the README, "Security". Secret scalars are wiped
 //!   on drop where this crate owns them, but field elements are `Copy` and temporaries may stay
 //!   on the stack.
-//! * **Plain Fiat-Shamir.** Proofs are Fiat-Shamir-compiled sigma protocols in the random-oracle
-//!   model; knowledge extraction is by rewinding. The theorem of the paper assumes an online
-//!   simulation-extractable NIZK, whose compilers are out of scope, as is the SNARK-based
-//!   variant.
+//! * **Plain Fiat-Shamir.** The pairing proofs are Fiat-Shamir-compiled sigma protocols. In the
+//!   random-oracle model their knowledge extraction rewinds. The theorem of the paper assumes
+//!   straight-line extraction, which the paper proves for these proofs in the algebraic group
+//!   model with random oracles, under the conditions of its Appendix A ("Straight-line
+//!   extraction in the AGM"). The SNARK-based variant is out of scope.
 //! * **The post-quantum instantiation** (feature `lattice`) runs Jali, whose proofs are Jali's
 //!   straight-line extractable proofs (Katsumata's transform, an argument that Jali gives as an
 //!   outline in the classical random-oracle model), or with the feature `lattice-plain`
@@ -95,6 +109,11 @@
 //!   (the request pseudorandom under MLWE, `s ≠ 0` extracted exactly), but its one-more
 //!   assumption is not estimated at these parameters (`pcreds::lattice`, "What the paper claims,
 //!   and what this code can claim").
+//! * **The UOV instantiation** (feature `uov`) proves with VOLE-in-the-head on the FAEST v2
+//!   building blocks. Zero knowledge and straight-line knowledge soundness are proved for
+//!   degree-2 constraints (the variants `SmallDegree2`, `FastDegree2`), not for the degree 16 of
+//!   `Small` and `Fast`, and their simulation extractability is assumed (`pcreds::uov`, "What the
+//!   paper claims, and what this code can claim").
 
 // docs.rs builds with `--cfg docsrs` on nightly: feature-gated items get an "Available on crate
 // feature …" badge. Stable builds never see the attribute.
@@ -111,6 +130,7 @@
 // stay snake_case / lowercase. clippy would prefer `Bbs`-style names, hence this allowance.
 #![allow(clippy::upper_case_acronyms)]
 
+pub mod curve;
 pub mod error;
 pub mod hash;
 pub mod kiprf;
@@ -120,6 +140,7 @@ pub mod pcreds;
 mod sample;
 pub mod serialization;
 pub mod sigma;
+pub mod wipe;
 
 pub use crate::error::Error;
 

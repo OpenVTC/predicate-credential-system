@@ -68,7 +68,7 @@ fn the_tags_of_an_issuance() {
     assert_ne!(xq, x0);
 
     let attesters: Vec<Ternary> = (0..3).map(|_| tag.keygen(&mut rng)).collect();
-    let tags: Vec<(LWRTag, RoundingError)> = attesters
+    let tags: Vec<(LWRTag, Box<RoundingError>)> = attesters
         .iter()
         .map(|k| tag.eval_with_error(k, &xq).unwrap())
         .collect();

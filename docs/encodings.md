@@ -14,9 +14,10 @@ There are three representations:
   Table "Sizes" (§7.1). A proof is written without a length: the number of its responses is a
   constant of the backend and of the proof's kind, never a number read from the wire.
 * **The canonical encoding** of every object (`serialization::{to_bytes, from_bytes}`, the
-  blanket trait `WireFormat`): the compressed arkworks encoding, derived field by field
-  (`CanonicalSerialize`), except for a proof, which is its number of responses and its NARG
-  string. For the messages it is self-describing (vectors carry their length) and a few bytes
+  blanket trait `WireFormat`): `ark-serialize`'s framing with the compressed encoding of every
+  group element and the 32-byte little-endian encoding of every scalar (module `curve`, the bytes
+  that arkworks wrote for BLS12-381 in earlier versions), field by field, except for a proof,
+  which is its number of responses and its NARG string. For the messages it is self-describing (vectors carry their length) and a few bytes
   longer than the compact format. For everything else it is the only byte form.
 * **JSON** (feature `serde`): a canonical encoding as one multibase base58btc string, and the
   messages as JSON objects whose leaves are such strings.
@@ -30,8 +31,8 @@ are given, however it was built.
 
 Every accepted byte string is therefore the unique encoding of the value it decodes to. This
 includes `IssuanceRecord`, whose decoder requires the identifiers in strictly increasing order,
-which is how it encodes them: the decoder of a set in arkworks would accept them in any order and
-repeated (checked: a 120-byte encoding that lists one identifier twice is refused, as is one with
+which is how it encodes them: the decoder of a set in `ark-serialize` would accept them in any
+order and repeated (checked: a 120-byte encoding that lists one identifier twice is refused, as is one with
 two identifiers out of order).
 
 ## Elements over BLS12-381
@@ -124,8 +125,9 @@ wiped on drop (the blanket `WireFormat::to_bytes` would return the same bytes in
 Every oracle but `H_1` is a SHA-256 transcript of framed items (module `hash`): an item is
 `LE64(len(label)) ‖ label ‖ LE64(len(data)) ‖ data`, the first item is `("dst", DST)` with
 `DST = "PCS-V1" ‖ suffix`, values enter in their canonical encoding, and integers as `LE64`. A
-scalar output is `hash_to_field(DST, digest)` with arkworks' `DefaultFieldHasher<Sha256, 128>`
-(not RFC 9380 `hash_to_field` when hashing to `Z_p`; module `hash`).
+scalar output is `hash_to_field(DST, digest)` as arkworks' `DefaultFieldHasher<Sha256, 128>`
+computes it (not RFC 9380 `hash_to_field` when hashing to `Z_p`: a `Z_pad` of 48 instead of 64
+bytes, module `hash`).
 
 | digest / oracle | suffix | items after `dst`, in order |
 |---|---|---|
@@ -188,7 +190,8 @@ coefficient`, `LE32(number of terms)` and its terms
 for the pairing `e(P, Q)` of the two elements), then `LE32(count) ‖ G_1 elements` and
 `LE32(count) ‖ G_2 elements`. No `G_T` element is part of an instance. A `G_T` commitment is
 written as `SerializeField(a, q, 12)` of FS -04 Appendix A.2.4: its 12 coordinates over `F_q` in
-arkworks' tower basis, each 48 bytes little-endian.
+the tower basis `F_{q^2} = F_q[u]/(u² + 1)`, `F_{q^6} = F_{q^2}[v]/(v³ − (u + 1))`,
+`F_{q^12} = F_{q^6}[w]/(w² − v)`, each 48 bytes little-endian (module `curve`).
 
 `tests/ietf_vectors.rs` runs the draft vectors (`kat/ietf/`) against this code.
 
@@ -350,7 +353,7 @@ matrices. The oracle `H_subj` of the PRC appendix is not implemented.
 | `σ*` | `()`, the empty encoding | 0 |
 | point (`LatticePoint`) | `00 ‖ d` for an identifier point, `01 ‖ d` for a recipient point, `d` the 32-byte digest of the oracle's transcript | 33 |
 | Jali proof (`LatticeProof`) | `LE32(len) ‖` the bytes of `Compiled::prove_bytes_with_seed` | `4 + len` |
-| `LatticeParams` | `LE64(len(L)) ‖ L`; `format`, 16 × `LE64` (3, `d` = 1024, `q`, `γ` = 15, `p` = 65,536, `q_t`, `m` = 168, `⌊γ/2⌋` = 7, `e_deg` = 128, `β_u` = `β_x` = `β_r` = 1, `ℓ_r` = 3, `⌊β_s²⌋` = 90,803,788,942, the proof degree 128, `Q_max` = 2^48); `pp_Σ`; `pp_seed` (32); the SHA-256 of the `tag`, `att`, `iss` and `possess` parameter files (128); `LE64(5) ‖` the Jali version (`0.3.0`, ASCII); `LE64(31) ‖ R_att:s=bdlop;R_Possess:s=bdlop`, then, in the default extractable build and not in the plain build of the feature `lattice-plain`, `LE64(20) ‖ jali-extractable:rom` and the SHA-256 of the four extraction files in the same order (128) | `13,304 + len(L)`, plain build `13,148 + len(L)` |
+| `LatticeParams` | `LE64(len(L)) ‖ L`; `format`, 16 × `LE64` (3, `d` = 1024, `q`, `γ` = 15, `p` = 65,536, `q_t`, `m` = 168, `⌊γ/2⌋` = 7, `e_deg` = 128, `β_u` = `β_x` = `β_r` = 1, `ℓ_r` = 3, `⌊β_s²⌋` = 90,803,788,942, the proof degree 128, `Q_max` = 2^48); `pp_Σ`; `pp_seed` (32); the SHA-256 of the `tag`, `att`, `iss` and `possess` parameter files (128); `LE64(5) ‖` the Jali version (`0.3.4`, ASCII); `LE64(31) ‖ R_att:s=bdlop;R_Possess:s=bdlop`, then, in the default extractable build and not in the plain build of the feature `lattice-plain`, `LE64(20) ‖ jali-extractable:rom` and the SHA-256 of the four extraction files in the same order (128) | `13,304 + len(L)`, plain build `13,148 + len(L)` |
 
 Every decoder checks canonicity whatever `Validate` flag it is given, so a non-canonical tag
 `T + p z` cannot be represented. The decoder of `LatticeParams` refuses every item but the label,
@@ -400,17 +403,17 @@ Python references (hashlib; `tools/lattice/ref_oracles.py`, `ref_tag.py` and `re
 | `H_mat(hid ‖ d)` for `d` = SHA-256 of `x_0 of the known answers`: first four entries, last entry, sum mod 2^32, SHA-256 of its 430,080-byte packing (20 bits per entry, row-major) | 496402, 514285, 814601, 373056; 159920; 2864530562; `83c01a4e4e6c40c17e20fbd030a2bfe853def93ca4d74d9cbcecf411bae4cb03` |
 | `H_mat(req ‖ 00 01 … 1f)`: the same | 428025, 418361, 942340, 678679; 615441; 2927140858; `79f2ea330ea17730f898ebf167ab8aed56ec61870aac328a71b7ff534e74b9cf` |
 | `Tag(K, x_0)` at that point, for `K_i = ((i · 0x9E3779B1 mod 2^32) >> 16) mod 3 − 1`: first entries, SHA-256 of its encoding | 40124, 45340, 45497, 37072; `8be2ced09c3f47fadf4110f242dd1c0aa7bd4ea01f53022ff836e210c2daf227` |
-| the encoding of `LatticeParams`: length, SHA-256 | 13,319, `dc88a6b25cc276ff679d826a34501fa1fcd86f3709e100f79a55b61e0969e901` |
-| digest of `pp` | `8da1f24b0fd228f2d91355d4000d8f80a7319a8bedf78d73606abcb8ba67a8c6` |
-| `d` of the identifier point for `hvk` = (5, …, 5) | `1863d36961913c03444e2a54ba10090f1c33db0ba05d4eeba996a2b0a1727628` |
-| `d` of the recipient point for that `hvk` and `id` = bytes 0..255 then 80 zero bytes (counter 0) | `605e2b468a168d41b20511d4831b49dd34134e891d396f8802b66f2a939c5761` |
+| the encoding of `LatticeParams`: length, SHA-256 | 13,319, `e81c9abf3e28c8ed859bab2eea701499c2d32bdb4069f9f97598188cbaa8e4f7` |
+| digest of `pp` | `4555d5ae29f276a5a5be3b219da7822f025948fc1e1a2f0b727d1ed3887f7478` |
+| `d` of the identifier point for `hvk` = (5, …, 5) | `d2367666260827245afc45590ad8dfc29788610be3b6b1219304ba21fe9526c5` |
+| `d` of the recipient point for that `hvk` and `id` = bytes 0..255 then 80 zero bytes (counter 0) | `46a23df01419e8cfc64448eb948829beb6996a558758271153ecc120a636d27e` |
 
-The last four values are those of the default, extractable build with Jali 0.3.0, whose version the encoding of `LatticeParams` holds. In the plain build
+The last four values are those of the default, extractable build with Jali 0.4.1, whose version the encoding of `LatticeParams` holds. In the plain build
 (feature `lattice-plain`, `ref_contexts.py --plain`) they are 13,163 and
-`da6a6903e9113c4e683154190cd73d0dec1e869d4a3ba4c8fd2db7e83fad4373`,
-`41713d9df7435f52f92385e25eb0f07085b8e8d44301fde19395745c1ac7aaf3`,
-`d8d8b3a1e46327596631a2afa95a7469f2bb5d4318fb2ec66fc08610736e3538` and
-`adf57807ac7426481b307f96d020eadf00af83ee7e862aced4dea03f7bf97df2`.
+`a6c1436ae3e145a7feb6dc3d4e9f339ed8611a44e31e0fe12808ca38a7fe887f`,
+`16d10f035475d73024b4a98195fdbe34db5910be9ffac0bfe87271977bf8a8cb`,
+`a16b2debe6f746b24d357501c63ee379ee2a3313edd0f9c92bdb86d2985018ed` and
+`bcc3799b8d067cb97118ffc3dc99e0991152c4df9e28dda987d4ab5b34ec6786`.
 
 The parameter sets are pinned by SHA-256 (`lattice::sets`): `tag` `aa598dab…b430`, `att`
 `b7f5fd92…c736`, `iss` `99497d95…1db3`, `possess` `18ad0181…df45`. So are their extraction sets:

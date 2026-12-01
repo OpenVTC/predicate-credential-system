@@ -140,11 +140,34 @@ fn lift(ring: &Arc<Ring>, x: &Rq) -> Result<Poly, jali::Error> {
 
 /// The polynomial of `ring` with the integer coefficients `values` (exactly $`d`$ of them). Jali
 /// wipes the input vector after the reduction.
+///
+/// The values go in as their representatives in $`[0, q)`$ ([`canonical`]): the witnesses'
+/// coefficients are below $`q`$ in absolute value, and Jali's reduction branches on the sign of
+/// a coefficient and divides when it is $`q`$ or more, so that it then takes the same path for
+/// every coefficient. A larger value still gives the right polynomial (it stays congruent).
 pub(crate) fn int_poly(
     ring: &Arc<Ring>,
     values: impl IntoIterator<Item = i128>,
 ) -> Result<Poly, Error> {
-    Poly::new(ring.clone(), values.into_iter().collect()).map_err(jali_error)
+    let q = modulus(ring);
+    let values = values.into_iter().map(|x| canonical(x, q)).collect();
+    Poly::new(ring.clone(), values).map_err(jali_error)
+}
+
+/// The modulus of a statement ring ($`q`$ or $`q_t`$, below $`2^{21}`$): the low word of Jali's
+/// 256-bit value.
+#[allow(
+    clippy::useless_conversion,
+    reason = "a word has 64 bits on 64-bit targets and 32 on 32-bit ones"
+)]
+fn modulus(ring: &Ring) -> i128 {
+    i128::from(u64::from(ring.modulus().as_words()[0]))
+}
+
+/// `x + q` for `x < 0` and `x` otherwise, by a mask: the representative of `x` in $`[0, q)`$
+/// for $`|x| < q`$, without a branch.
+fn canonical(x: i128, q: i128) -> i128 {
+    x + (q & (x >> 127))
 }
 
 /// A ternary polynomial as a statement-ring polynomial.
@@ -157,9 +180,11 @@ pub(crate) fn ternary_poly(ring: &Arc<Ring>, x: &Ternary) -> Result<Poly, Error>
 /// (statement-ring polynomials).
 pub(crate) fn e_subring(ring: &Arc<Ring>, e: &[i8; M]) -> Result<Vec<Poly>, Error> {
     let stride = D / E_DEG;
+    let q = modulus(ring);
     let mut out = vec![vec![0i128; D]; E_COUNT];
     for (j, &x) in e.iter().enumerate() {
-        out[j / E_DEG][stride * (j % E_DEG)] = i128::from(x);
+        // In [0, q), as `int_poly` passes them.
+        out[j / E_DEG][stride * (j % E_DEG)] = canonical(i128::from(x), q);
     }
     // `Poly::new` wipes each vector it consumes
     out.into_iter()
@@ -485,10 +510,21 @@ pub(crate) fn prove<R: RngCore + CryptoRng + ?Sized>(
     context: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
+    // DIT for this thread's part of the proof, and with the features `parallel` and
+    // `constant-time` the proof itself in the pool of threads that keep DIT set
+    // (side-channel-toolkit's `dit::pool`): Jali's parallel prover runs its attempts on the threads
+    // of the pool it runs in, and a guard is per thread.
+    #[cfg(feature = "constant-time")]
+    let _dit = side_channel_toolkit::dit::DitGuard::new();
     let compiled = statement.compile(set.params.clone()).map_err(jali_error)?;
     for _ in 0..MAX_PROOF_ATTEMPTS {
         let seed = fresh_seed(rng);
-        match prove_in_mode(&compiled, set, pp_seed, witness, context, *seed) {
+        let attempt = || prove_in_mode(&compiled, set, pp_seed, witness, context, &seed);
+        #[cfg(all(feature = "parallel", feature = "constant-time"))]
+        let result = side_channel_toolkit::dit::pool().install(attempt);
+        #[cfg(not(all(feature = "parallel", feature = "constant-time")))]
+        let result = attempt();
+        match result {
             Err(jali::Error::RestartLimit) => {}
             result => return result.map_err(jali_error),
         }
@@ -499,19 +535,26 @@ pub(crate) fn prove<R: RngCore + CryptoRng + ?Sized>(
 }
 
 /// One proof with `seed`: Jali's straight-line extractable mode with the extraction set of `set`
-/// in the extractable build, plain Fiat–Shamir otherwise.
+/// in the extractable build, plain Fiat–Shamir otherwise. The seed goes by reference, so that no
+/// copy of it leaves its wiping buffer.
 fn prove_in_mode(
     compiled: &Compiled,
     set: ProofSet<'_>,
     pp_seed: [u8; 32],
     witness: &Witness,
     context: &[u8],
-    seed: [u8; 32],
+    seed: &[u8; 32],
 ) -> Result<Vec<u8>, jali::Error> {
     if STRAIGHT_LINE {
-        compiled.prove_extractable_bytes_with_seed(pp_seed, set.extraction, witness, context, seed)
+        compiled.prove_extractable_bytes_with_seed_ref(
+            pp_seed,
+            set.extraction,
+            witness,
+            context,
+            seed,
+        )
     } else {
-        compiled.prove_bytes_with_seed(pp_seed, witness, context, seed)
+        compiled.prove_bytes_with_seed_ref(pp_seed, witness, context, seed)
     }
 }
 
@@ -579,6 +622,28 @@ mod tests {
     };
 
     const LABEL: &[u8] = b"PCREDS-LATTICE-RELATION-TESTS";
+
+    /// `int_poly` gives the polynomial of the plain values: `canonical` keeps the residue of
+    /// every value, below q in absolute value as above, and maps the former into [0, q).
+    #[test]
+    fn canonical_values_give_the_same_polynomials() {
+        let rings = Rings::new().unwrap();
+        let mut rng = StdRng::seed_from_u64(0x5eed_0008);
+        for ring in [&rings.c, &rings.t] {
+            let q = modulus(ring);
+            let mut values: Vec<i128> = vec![0, 1, -1, q - 1, 1 - q, q, -q, 3 * q + 5, -7 * q - 3];
+            while values.len() < D {
+                values.push(i128::from(rng.next_u32() as i32 >> 8));
+            }
+            let plain = Poly::new(ring.clone(), values.clone()).unwrap();
+            assert_eq!(int_poly(ring, values.clone()).unwrap(), plain);
+            for &x in &values {
+                if x.unsigned_abs() < q.unsigned_abs() {
+                    assert_eq!(canonical(x, q), x.rem_euclid(q), "x {x}");
+                }
+            }
+        }
+    }
 
     /// The probe modulus of the export: a prime that no constraint uses, so that every
     /// constraint is lifted as at the proof modulus the tool will choose

@@ -34,10 +34,9 @@
 //! between runs; every assertion holds for every choice of them.
 
 use affinidi_bbs::{self as abbs, Ciphersuite};
-use ark_bls12_381::{Bls12_381, Fr, G1Affine, G1Projective};
-use ark_ec::CurveGroup;
-use ark_ff::{UniformRand, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use predicate_credential_system::curve::{
+    Bls12_381, G1Affine, G1Projective, PrimeGroup, Scalar as Fr, ScalarField, WireScalar,
+};
 use predicate_credential_system::{
     Error,
     hash::bls12_381::G1Hasher,
@@ -112,12 +111,7 @@ fn our_scalar(x: &abbs::Scalar) -> Fr {
 }
 
 fn compressed(point: &G1Projective) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    point
-        .into_affine()
-        .serialize_compressed(&mut out[..])
-        .expect("encode");
-    out
+    G1Affine::from(point).to_compressed()
 }
 
 /// THEIR `blind_verify` on OUR credential: signer messages, committed messages, and `ρ` as the
@@ -403,7 +397,7 @@ fn core_signatures_are_credentials_and_back() {
     );
     let scalar = |m: &[u8]| ietf::message_to_scalar(Interface::Core, m).expect("scalar");
     let (usk, rho) = (scalar(USK_BYTES), scalar(RHO_BYTES));
-    let member = d.pcreds.user(&d.hvk, usk).expect("user");
+    let member = d.pcreds.user(&d.hvk, WireScalar(usk)).expect("user");
 
     // (ii) THEY sign the two messages; with ρ, the signature is OUR credential on usk …
     let signature =
@@ -430,7 +424,9 @@ fn core_signatures_are_credentials_and_back() {
     );
     let label_derived = Scheme::setup(LABEL).expect("setup");
     let hvk_there = label_derived.helper_key(&d.keys.vk).expect("hvk");
-    let member_there = label_derived.user(&hvk_there, usk).expect("user");
+    let member_there = label_derived
+        .user(&hvk_there, WireScalar(usk))
+        .expect("user");
     assert_eq!(
         label_derived
             .credential(&hvk_there, &member_there, ours(&signature, &rho))
@@ -445,7 +441,7 @@ fn core_signatures_are_credentials_and_back() {
     // takes byte messages only and ρ is uniform, so THEIR B for the two scalars, built from
     // their generators and domain, is compared with OURS (both sides verify
     // e(A, PK·BP_2^e) = e(B, BP_2), and `keys` checked that BP_2 = g̃).
-    let (usk_n, rho_n) = (*newcomer.expose_key(), issued.as_inner().rho);
+    let (usk_n, rho_n) = (newcomer.expose_key().0, issued.as_inner().rho);
     let g = abbs::generators::create_generators(3, CS).unwrap();
     let domain =
         abbs::generators::calculate_domain(&d.keys.pk, &g[0], &g[1..], HEADER, CS).unwrap();
@@ -487,8 +483,14 @@ fn blind_issuance_with_no_signer_message_crosses_both_ways() {
     );
     // their committed messages are byte strings: the users' keys are their IETF scalars
     let scalar = |m: &[u8]| ietf::message_to_scalar(Interface::Blind, m).expect("scalar");
-    let member = d.pcreds.user(&d.hvk, scalar(USK_BYTES)).expect("user");
-    let newcomer = d.pcreds.user(&d.hvk, scalar(NEWCOMER_BYTES)).expect("user");
+    let member = d
+        .pcreds
+        .user(&d.hvk, WireScalar(scalar(USK_BYTES)))
+        .expect("user");
+    let newcomer = d
+        .pcreds
+        .user(&d.hvk, WireScalar(scalar(NEWCOMER_BYTES)))
+        .expect("user");
 
     // (ii) THEIR prover commits to usk, THEIR signer signs blindly with NO signer message: the
     // signature on (secret_prover_blind, usk) is OUR credential with ρ = secret_prover_blind
@@ -506,9 +508,7 @@ fn blind_issuance_with_no_signer_message_crosses_both_ways() {
         .expect("their blind signature is our credential");
     // OUR BlindIssue answers THEIR commitment C' (its first 48 bytes) once the public part is
     // multiplied in: C = h_0 · C' = B(usk, spb)
-    let c_prime: G1Projective = G1Affine::deserialize_compressed(&commitment[..48])
-        .expect("C'")
-        .into();
+    let c_prime: G1Projective = G1Projective::read_encoded(&commitment[..48]).expect("C'");
     let request = G1Request(d.base().h0 + c_prime);
     assert_eq!(request.0, d.base().b(&scalar(USK_BYTES), &rho));
     let pre = <Bbs as Base<E>>::blind_issue(d.base(), &d.keys.our_sk, &request, &mut rng)
@@ -556,7 +556,10 @@ fn blind_issuance_with_no_signer_message_crosses_both_ways() {
 
     // a root admission is the same object
     let root_bytes: &[u8] = b"a root user's byte string";
-    let root = d.pcreds.user(&d.hvk, scalar(root_bytes)).expect("user");
+    let root = d
+        .pcreds
+        .user(&d.hvk, WireScalar(scalar(root_bytes)))
+        .expect("user");
     let root_cred = d.issue(&root, Vec::new(), Decision::Root, &mut rng);
     let root_rho = root_cred.as_inner().rho;
     assert!(blind_verdict(
@@ -576,7 +579,7 @@ fn the_pseudonym_interface_certifies_usk_for_zero_entropy() {
         b"pseudonym interface: key material, 32+ bytes",
         1,
     );
-    let zero = Fr::zero();
+    let zero = Fr::ZERO;
 
     // (i) a root admission through the protocol, for a user with a RANDOM key: every input of
     // THEIR nym verifier is a scalar, so it checks the credential as it is
@@ -585,21 +588,21 @@ fn the_pseudonym_interface_certifies_usk_for_zero_entropy() {
     assert!(nym_verdict(
         &d.keys.pk,
         root_cred.as_inner(),
-        root.expose_key(),
+        &root.expose_key().0,
         &zero
     ));
-    let epsilon = Fr::rand(&mut rng);
+    let epsilon = Fr::uniform(&mut rng);
     assert!(!nym_verdict(
         &d.keys.pk,
         root_cred.as_inner(),
-        root.expose_key(),
+        &root.expose_key().0,
         &epsilon
     ));
 
     // (ii) THEIR prover commits to the member's usk, THEIR signer signs with entropy 0
     let member = d.pcreds.register(&d.hvk, &mut rng).expect("register");
     let (commitment, spb) =
-        abbs::nym_commit(their_scalar(member.expose_key()), &[], CS).expect("their nym_commit");
+        abbs::nym_commit(their_scalar(&member.expose_key().0), &[], CS).expect("their nym_commit");
     let rho = our_scalar(&spb);
     let sign = |entropy: &Fr| {
         let signature = abbs::blind_sign_with_nym(
@@ -627,7 +630,7 @@ fn the_pseudonym_interface_certifies_usk_for_zero_entropy() {
     );
     let shifted = d
         .pcreds
-        .user(&d.hvk, *member.expose_key() + epsilon)
+        .user(&d.hvk, WireScalar(member.expose_key().0 + epsilon))
         .expect("user");
     assert_ne!(shifted.id(), member.id());
     assert!(d.pcreds.credential(&d.hvk, &shifted, moved).is_ok());
@@ -639,13 +642,13 @@ fn the_pseudonym_interface_certifies_usk_for_zero_entropy() {
     assert!(nym_verdict(
         &d.keys.pk,
         issued.as_inner(),
-        newcomer.expose_key(),
+        &newcomer.expose_key().0,
         &zero
     ));
     assert!(!nym_verdict(
         &d.keys.pk,
         issued.as_inner(),
-        member.expose_key(),
+        &member.expose_key().0,
         &zero
     ));
 }
@@ -739,7 +742,10 @@ fn the_show_is_the_ietf_show_but_the_proofs_differ() {
         1,
     );
     let scalar = |m: &[u8]| ietf::message_to_scalar(Interface::Core, m).expect("scalar");
-    let member = d.pcreds.user(&d.hvk, scalar(USK_BYTES)).expect("user");
+    let member = d
+        .pcreds
+        .user(&d.hvk, WireScalar(scalar(USK_BYTES)))
+        .expect("user");
     let messages = [USK_BYTES, RHO_BYTES];
     let signature = abbs::sign(&d.keys.sk, &d.keys.pk, HEADER, &messages).expect("their sign");
     let cred = d
@@ -756,9 +762,7 @@ fn the_show_is_the_ietf_show_but_the_proofs_differ() {
     );
     let bytes = their_proof.to_bytes();
     let point = |i: usize| -> G1Projective {
-        G1Affine::deserialize_compressed(&bytes[48 * i..48 * (i + 1)])
-            .expect("a point of their proof")
-            .into()
+        G1Projective::read_encoded(&bytes[48 * i..48 * (i + 1)]).expect("a point of their proof")
     };
     let show = BBSShow {
         a_bar: point(0),

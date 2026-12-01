@@ -18,9 +18,9 @@
 //!
 //! All runs are seeded.
 
-use ark_bls12_381::{Bls12_381, G1Projective};
 use predicate_credential_system::{
     Error,
+    curve::{Bls12_381, G1Projective},
     hash::bls12_381::G1Hasher,
     kiprf::{DDH, ProtocolTag},
     pcreds::{

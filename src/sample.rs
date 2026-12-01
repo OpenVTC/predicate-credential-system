@@ -1,15 +1,14 @@
 //! Sampling helpers shared by the instantiations.
 //!
 //! The paper samples several values from `Z_p^* = Z_p \ {0}` (the `Tag_DDH` key, the `Σ-PS`
-//! re-randomizer `r` and blinding exponent `u`, ...). arkworks has no such sampler, so it is
-//! written once here. The masks of the sigma protocols are drawn by [`random_scalar`], the
-//! sampler that `draft-irtf-cfrg-sigma-protocols-04` recommends (§2.2).
+//! re-randomizer `r` and blinding exponent `u`, ...): [`nonzero_scalar`]. The masks of the sigma
+//! protocols are drawn by [`random_scalar`], the sampler that `draft-irtf-cfrg-sigma-protocols-04`
+//! recommends (§2.2).
 
-use ark_ff::{Field, PrimeField};
-use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::Zeroizing;
+use crate::wipe::Secret;
+use rand_core::{CryptoRng, RngCore};
 
-use crate::hash::duplex_sponge::ns;
+use crate::{curve::ScalarField, hash::duplex_sponge::ns};
 
 /// `Group.random_scalar(rng)` of `draft-irtf-cfrg-sigma-protocols-04` (§2.2): `N_s + 16` bytes
 /// from `rng`, read as a little-endian integer and reduced modulo `p`, which is `DecodeField` of
@@ -21,28 +20,29 @@ use crate::hash::duplex_sponge::ns;
 /// buffer is wiped after use.
 pub(crate) fn random_scalar<F, R>(rng: &mut R) -> F
 where
-    F: PrimeField,
+    F: ScalarField,
     R: RngCore + CryptoRng + ?Sized,
 {
-    let mut buf = Zeroizing::new(vec![0u8; ns::<F>() + 16]);
+    let mut buf = Secret::new(vec![0u8; ns::<F>() + 16]);
     rng.fill_bytes(&mut buf);
-    F::from_le_bytes_mod_order(&buf)
+    F::reduce_le(&buf)
 }
 
 /// `x ← Z_p^*`: a uniform non-zero field element.
 ///
-/// Implementation note: rejection sampling on top of `F::rand`, which for prime fields is
-/// itself exact rejection sampling (random limbs, unused top bits masked, retry while the value
-/// is `≥ p`). The output is therefore exactly uniform on `F \ {0}` for a uniform `rng`, and the
-/// loop repeats with probability `1/p` per iteration.
+/// Implementation note: rejection sampling on top of [`ScalarField::uniform`], which is itself
+/// exact rejection sampling (random bytes, the bits above the bit length of `p` cleared, retry
+/// while the value is `≥ p`). The output is therefore exactly uniform on `F \ {0}` for a uniform
+/// `rng`, and the loop repeats with probability `1/p` per iteration. Whether it repeated reveals
+/// only that a draw was zero, nothing about the output.
 pub(crate) fn nonzero_scalar<F, R>(rng: &mut R) -> F
 where
-    F: Field,
+    F: ScalarField,
     R: RngCore + CryptoRng + ?Sized,
 {
     loop {
-        let x = F::rand(rng);
-        if !x.is_zero() {
+        let x = F::uniform(rng);
+        if !bool::from(x.is_zero()) {
             return x;
         }
     }
@@ -50,11 +50,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::Fr;
-    use ark_ff::Zero;
-    use ark_std::rand::{CryptoRng, Error, RngCore};
+    use ff::Field;
+    use rand_core::{CryptoRng, Error, RngCore};
 
     use super::*;
+    use crate::curve::Scalar as Fr;
 
     /// Yields all-zero output for the first `zeros` bytes-requests, then counts upwards.
     struct ZeroThenCounter {
@@ -97,18 +97,18 @@ mod tests {
     /// make the sampler return zero.
     #[test]
     fn zero_is_rejected() {
-        // Control: with this RNG, plain `Fr::rand` returns zero.
+        // Control: with this RNG, plain `ScalarField::uniform` returns zero.
         let mut rng = ZeroThenCounter {
             zero_calls: 4,
             counter: 0,
         };
-        assert!(<Fr as ark_ff::UniformRand>::rand(&mut rng).is_zero());
+        assert!(bool::from(Fr::uniform(&mut rng).is_zero()));
 
         let mut rng = ZeroThenCounter {
             zero_calls: 4,
             counter: 0,
         };
         let x: Fr = nonzero_scalar(&mut rng);
-        assert!(!x.is_zero());
+        assert!(!bool::from(x.is_zero()));
     }
 }

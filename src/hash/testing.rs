@@ -5,12 +5,11 @@
 //! tests can run the library over BN254 or over `G_2`). Never enable that feature in a
 //! deployment.
 
-use ark_ec::PrimeGroup;
-use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ff::Field as _;
 
 use super::{HashToGroup, Transcript};
-use crate::error::Error;
+use crate::{curve::PrimeGroup, error::Error};
 
 /// TEST-ONLY oracle into an arbitrary prime-order group: `H(m) = g^{H'(m)}` for a hash `H'` into
 /// the scalar field. The discrete logarithm of every output is known, so this is NOT a secure
@@ -41,8 +40,8 @@ impl<G: PrimeGroup> HashToGroup<G> for InsecureExponentHasher {
             t.append_bytes(b"deployment", &self.domain);
             t.append_u64(b"counter", counter);
             t.append_bytes(b"msg", msg);
-            let exponent: G::ScalarField = t.challenge_scalar();
-            if !exponent.is_zero() {
+            let exponent: G::Scalar = t.challenge_scalar();
+            if !bool::from(exponent.is_zero()) {
                 return G::generator() * exponent;
             }
             counter += 1;
@@ -52,19 +51,18 @@ impl<G: PrimeGroup> HashToGroup<G> for InsecureExponentHasher {
 
 #[cfg(test)]
 mod tests {
-    use ark_bn254::G1Projective;
-
     use super::*;
+    use crate::curve::G2Projective as G;
 
     #[test]
     fn behaves_like_an_oracle_into_the_group() {
-        let h = <InsecureExponentHasher as HashToGroup<G1Projective>>::new(b"d").unwrap();
-        let hash = |suffix: &[u8], msg: &[u8]| -> G1Projective { h.hash(suffix, msg) };
+        let h = <InsecureExponentHasher as HashToGroup<G>>::new(b"d").unwrap();
+        let hash = |suffix: &[u8], msg: &[u8]| -> G { h.hash(suffix, msg) };
         assert_eq!(hash(b"/A", b"m"), hash(b"/A", b"m"));
         assert_ne!(hash(b"/A", b"m"), hash(b"/A", b"n"));
         assert_ne!(hash(b"/A", b"m"), hash(b"/B", b"m"));
-        assert!(!hash(b"/A", b"m").is_zero());
-        let gens: Vec<G1Projective> = h.generators(b"/G", 3);
+        assert!(!bool::from(hash(b"/A", b"m").is_identity()));
+        let gens: Vec<G> = h.generators(b"/G", 3);
         assert!(gens[0] != gens[1] && gens[1] != gens[2] && gens[0] != gens[2]);
     }
 }

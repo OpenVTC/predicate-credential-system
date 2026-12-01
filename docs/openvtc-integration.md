@@ -60,18 +60,21 @@ Two consequences must be decided by the OpenVTC maintainers before any code is w
 
 - **Source.** OpenVTC's `deny.toml` denies git dependencies (`unknown-git = "deny"`) and
   registries other than crates.io. (Verified.) Every dependency of this crate comes from
-  crates.io, including the optional Jali 0.3.0 and `ntru-trapdoor` 0.1.1 (feature `lattice`),
-  so `cargo package` accepts the manifest. (Verified with Jali 0.1.1, with Jali 0.2.0 on
-  2026-11-15, and with Jali 0.3.0 on 2026-11-16.) The crate is on crates.io, released from
-  this repository by release-plz ([RELEASING.md](../RELEASING.md)), and vendoring it as a
-  workspace member remains an alternative.
-- **Licence.** This crate is MIT, which is on their allow-list for dependencies. Vendoring the
-  sources into the Apache-2.0 workspace is a separate decision.
+  crates.io: side-channel-toolkit 0.1.1, and the optional Jali 0.4.1 and `ntru-trapdoor` 0.2.1
+  (feature `lattice`) and quadric-uov 0.1.0 and voleith 0.1.0 (feature `uov`), so
+  `cargo package` accepts the manifest (the CI job `package`). The crate is on crates.io,
+  released from this repository by release-plz ([RELEASING.md](../RELEASING.md)), and vendoring
+  it as a workspace member remains an alternative.
+- **Licence.** This crate is MIT, which is on their allow-list for dependencies, and
+  side-channel-toolkit, quadric-uov and voleith are Apache-2.0, the licence of OpenVTC's
+  workspace. Vendoring the sources into the Apache-2.0 workspace is a separate decision.
 - **Toolchain.** Edition 2024 and `rust-version = "1.95.0"` on both sides. (Verified.)
-- **Footprint.** Measured for the earlier version of this crate, whose dependencies are
-  unchanged: added as a dependency of `openvtc-core`, it brought 13 new packages (the arkworks
-  stack), no duplicate versions, and built without warnings; the `serde` feature adds no package,
-  because `serde` and `multibase` are already in their graph.
+- **Footprint.** Measured for an earlier version of this crate, on arkworks: added as a dependency
+  of `openvtc-core`, it brought 13 new packages (the arkworks stack), no duplicate versions, and
+  built without warnings. The `serde` feature adds no package, because `serde` and `multibase` are
+  already in their graph. The crate now uses `bls12_381_plus` 0.10.0 instead of arkworks' curve
+  crates, while OpenVTC's `affinidi-bbs` 0.3.3 uses `bls12_381_plus` 0.8.18, so both versions
+  would be in their graph. Not yet re-measured.
 - **Feature gate.** Put the integration behind a non-default cargo feature of `openvtc-core`,
   e.g. `pcreds`, as they do for `openpgp-card`. (Proposed.)
 - **CI.** Their pipeline runs fmt, clippy with `-D warnings`, rustdoc with `-D warnings`,

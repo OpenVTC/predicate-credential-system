@@ -9,11 +9,9 @@ license = "Apache-2.0"
 
 [dependencies]
 predicate-credential-system = { path = "..", features = ["serde"] }
-ark-bls12-381 = { version = "0.6.0", default-features = false, features = ["curve", "std"] }
-ark-ec = { version = "0.6.0", default-features = false, features = ["std"] }
-ark-ff = { version = "0.6.0", default-features = false, features = ["std"] }
-ark-serialize = { version = "0.6.0", default-features = false, features = ["std"] }
-# MUST stay 0.8: ark_std::rand is rand 0.8.
+# The prime-order group traits of the crate's curve types (`G1Projective::generator`).
+group = { version = "0.14", default-features = false }
+# MUST stay 0.8: the crate takes the generators of rand 0.8 (rand_core 0.6).
 rand = { version = "0.8", features = ["std", "std_rng"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

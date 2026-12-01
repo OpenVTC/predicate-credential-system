@@ -29,7 +29,8 @@
 //! the three. [`pairing::PairingBackend`] is the pairing-based instantiation of §5 (`Σ-PS` and
 //! `Σ-BBS` with `Tag_DDH` and `Tag_DY` over BLS12-381, generalized Schnorr proofs); the
 //! post-quantum instantiation of §5.2.3 (`Σ-vSIS` with the short-key `Tag_LWR` and Jali proofs) is
-//! `lattice::LatticeBackend` (feature `lattice`).
+//! `lattice::LatticeBackend` (feature `lattice`), and the UOV instantiation of §5.2.4 (`Σ-UOV` with
+//! `Tag_Hash` and VOLE-in-the-head proofs) is `uov::UovBackend` (feature `uov`).
 //!
 //! # Example
 //!
@@ -37,8 +38,8 @@
 //! under the threshold policy `Pol_2` and proves membership on a message:
 //!
 //! ```
-//! use ark_bls12_381::{Bls12_381, G1Projective};
 //! use predicate_credential_system::{
+//!     curve::{Bls12_381, G1Projective},
 //!     hash::bls12_381::G1Hasher,
 //!     kiprf::DDH,
 //!     pcreds::{Decision, Policy, Reply, pairing::{PS, PairingProtocol}},
@@ -121,6 +122,8 @@ pub mod lattice;
 pub mod pairing;
 mod protocol;
 pub mod types;
+#[cfg(feature = "uov")]
+pub mod uov;
 
 pub use self::{
     backend::{AttestationStatement, Backend, IssuanceStatement, Leaf, ProofKind},

@@ -15,7 +15,7 @@ use crate::{
     ProtoError,
     applicant::VettingRequest,
     meta::StatementMeta,
-    scheme::{Bk, Fr, G1, point_text, scalar_text},
+    scheme::{Bk, Fr, Tag, point_text, scalar_text},
     token::{Reservation, TokenSpend, TokenWallet},
     vtc::{Vtc, enrolment_ssid, withdraw_context},
 };
@@ -70,12 +70,12 @@ impl VetterEngine {
     }
 
     /// The vetter's identifier under `period`, if it holds a credential for it.
-    pub fn id(&self, period: &str) -> Option<&G1> {
+    pub fn id(&self, period: &str) -> Option<&Tag> {
         self.enrolments.get(period).map(|e| e.user.id())
     }
 
     /// Every identifier the vetter holds, one per period.
-    pub fn ids(&self) -> impl Iterator<Item = &G1> {
+    pub fn ids(&self) -> impl Iterator<Item = &Tag> {
         self.enrolments.values().map(|e| e.user.id())
     }
 
@@ -329,9 +329,9 @@ impl VetterEngine {
         &self,
         vtc: &Vtc,
         period: &str,
-        applicant_id: &G1,
+        applicant_id: &Tag,
         rng: &mut R,
-    ) -> Result<(G1, FSProof<Fr>), ProtoError> {
+    ) -> Result<(Tag, FSProof<Fr>), ProtoError> {
         let enrolment = self.enrolment(vtc, period)?;
         let hvk = vtc.hvk(period)?;
         let params = vtc.pcreds().params();

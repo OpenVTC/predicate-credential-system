@@ -57,9 +57,11 @@
 //! target (a tag) or a base (a shown credential) is chosen after the challenge. The test suite
 //! mounts that attack.
 //!
-//! Security of the transform is in the random-oracle model for the duplex sponge. Knowledge
-//! extraction from a Fiat-Shamir proof is by rewinding (Sigma -04 §7.2). The paper's
-//! straight-line alternatives are out of scope of this crate.
+//! Security of the transform is in the random-oracle model for the duplex sponge, where knowledge
+//! extraction from a Fiat-Shamir proof is by rewinding (Sigma -04 §7.2). For the relations of
+//! `Π_PCreds`, the paper proves straight-line extraction from these proofs in the algebraic group
+//! model with random oracles, under the conditions of its Appendix A ("Straight-line extraction
+//! in the AGM").
 //!
 //! # In formulas
 //!
@@ -72,12 +74,11 @@
 //!
 //! [`derive_session_id`]: crate::hash::duplex_sponge::derive_session_id
 
-use ark_ff::PrimeField;
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
     Write,
 };
-use ark_std::rand::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, RngCore};
 
 use super::{
     codec::{scalar_from_bytes, scalar_len, write_scalar},
@@ -85,6 +86,7 @@ use super::{
     relation::LinearRelation,
 };
 use crate::{
+    curve::ScalarField,
     error::Error,
     hash::duplex_sponge::{DuplexSponge, derive_session_id, squeeze_scalar},
 };
@@ -103,8 +105,10 @@ pub const FLAVOR: &str = "CMPT";
 /// `PCS-V01-SIGMA04-CMPT-with-{suite}-ctx-{hex(ctx)}`.
 ///
 /// ```
-/// use ark_bls12_381::G1Projective;
-/// use predicate_credential_system::sigma::{GroupRelation, fiat_shamir};
+/// use predicate_credential_system::{
+///     curve::G1Projective,
+///     sigma::{GroupRelation, fiat_shamir},
+/// };
 ///
 /// let rel = GroupRelation::<G1Projective>::new();
 /// assert_eq!(
@@ -178,14 +182,14 @@ pub fn challenge<R: LinearRelation>(
 /// `LE64(n) ‖ NARG string`, the number `n` of responses as a little-endian `u64` and then the
 /// NARG string itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FSProof<F: PrimeField> {
+pub struct FSProof<F: ScalarField> {
     /// The challenge `c`.
     pub challenge: F,
     /// The responses `z_j = r_j + c·x_j`, in variable order.
     pub responses: Vec<F>,
 }
 
-impl<F: PrimeField> FSProof<F> {
+impl<F: ScalarField> FSProof<F> {
     /// Size in bytes of the NARG string: `(1 + #responses)` scalars of `N_s` bytes.
     #[must_use]
     pub fn compact_size(&self) -> usize {
@@ -266,14 +270,14 @@ impl<F: PrimeField> FSProof<F> {
 }
 
 /// Reads one scalar of `N_s` bytes, strictly (Sigma -04 §8.2.2).
-fn read_scalar<F: PrimeField, R: Read>(mut reader: R) -> Result<F, SerializationError> {
+fn read_scalar<F: ScalarField, R: Read>(mut reader: R) -> Result<F, SerializationError> {
     let mut buf = vec![0u8; scalar_len::<F>()];
     reader.read_exact(&mut buf)?;
     scalar_from_bytes(&buf).ok_or(SerializationError::InvalidData)
 }
 
 /// `LE64(n) ‖ NARG string`.
-impl<F: PrimeField> CanonicalSerialize for FSProof<F> {
+impl<F: ScalarField> CanonicalSerialize for FSProof<F> {
     fn serialize_with_mode<W: Write>(
         &self,
         mut writer: W,
@@ -289,7 +293,7 @@ impl<F: PrimeField> CanonicalSerialize for FSProof<F> {
     }
 }
 
-impl<F: PrimeField> Valid for FSProof<F> {
+impl<F: ScalarField> Valid for FSProof<F> {
     fn check(&self) -> Result<(), SerializationError> {
         Ok(())
     }
@@ -297,7 +301,7 @@ impl<F: PrimeField> Valid for FSProof<F> {
 
 /// `LE64(n) ‖ NARG string`, with canonical scalars. The count `n` comes from the wire: nothing is
 /// allocated ahead of the input that backs it.
-impl<F: PrimeField> CanonicalDeserialize for FSProof<F> {
+impl<F: ScalarField> CanonicalDeserialize for FSProof<F> {
     fn deserialize_with_mode<R: Read>(
         mut reader: R,
         compress: Compress,
@@ -428,21 +432,19 @@ pub fn verify_compact<R: LinearRelation>(tag: &[u8], rel: &R, narg: &[u8]) -> bo
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-    use ark_ec::PrimeGroup;
-    use ark_ff::{BigInteger, Field, One, UniformRand};
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::{
+        curve::{Bls12_381, G1Projective, G2Projective, Scalar as Fr},
         serialization::WireFormat,
         sigma::relation::{GroupRelation, GtEquation, LinearEquation, PairingRelation},
     };
 
     fn statement(rng: &mut StdRng) -> (GroupRelation<G1Projective>, Vec<Fr>) {
-        let g = G1Projective::generator();
-        let h = g * Fr::rand(rng);
-        let (x, y) = (Fr::rand(rng), Fr::rand(rng));
+        let g = G1Projective::GENERATOR;
+        let h = g * Fr::uniform(rng);
+        let (x, y) = (Fr::uniform(rng), Fr::uniform(rng));
         let mut rel = GroupRelation::new();
         let (vx, vy) = (rel.alloc_scalar(), rel.alloc_scalar());
         rel.add_equation(LinearEquation::new(vec![(vx, g), (vy, h)], g * x + h * y))
@@ -462,8 +464,7 @@ mod tests {
         let narg = proof.to_narg();
         assert_eq!(narg.len(), 3 * 32);
         assert_eq!(narg.len(), proof.compact_size());
-        let mut le = Vec::new();
-        proof.challenge.serialize_compressed(&mut le).unwrap();
+        let mut le = proof.challenge.to_le_vec();
         le.reverse();
         assert_eq!(narg[..32], le[..], "the challenge is written big-endian");
         assert_eq!(FSProof::<Fr>::from_narg(&narg, 2).unwrap(), proof);
@@ -513,11 +514,11 @@ mod tests {
     /// A relation of the pairing extension over BLS12-381: a `G_1`, a `G_2` and a `G_T` equation
     /// sharing the variables `(x, y)`, with coefficients other than 1.
     fn extension_statement(rng: &mut StdRng) -> (PairingRelation<Bls12_381>, Vec<Fr>) {
-        let (g1, g2) = (G1Projective::generator(), G2Projective::generator());
-        let (x, y) = (Fr::rand(rng), Fr::rand(rng));
-        let (p, h) = (g1 * Fr::rand(rng), g1 * Fr::rand(rng));
-        let q = g2 * Fr::rand(rng);
-        let (one, three) = (Fr::one(), Fr::from(3u64));
+        let (g1, g2) = (G1Projective::GENERATOR, G2Projective::GENERATOR);
+        let (x, y) = (Fr::uniform(rng), Fr::uniform(rng));
+        let (p, h) = (g1 * Fr::uniform(rng), g1 * Fr::uniform(rng));
+        let q = g2 * Fr::uniform(rng);
+        let (one, three) = (Fr::ONE, Fr::from(3u64));
         let mut rel = PairingRelation::new();
         let (vx, vy) = (rel.alloc_scalar(), rel.alloc_scalar());
         rel.add_g1(LinearEquation::new(vec![(vx, p), (vy, h)], p * x + h * y))
@@ -534,7 +535,7 @@ mod tests {
 
     /// `s + p`, big-endian, for a canonical 32-byte `s` (the sum stays below `2^256`).
     fn plus_modulus(s: &[u8]) -> Vec<u8> {
-        let p = Fr::MODULUS.to_bytes_be();
+        let p = Fr::modulus_be();
         let mut out = vec![0u8; 32];
         let mut carry = 0u16;
         for i in (0..32).rev() {
@@ -600,7 +601,7 @@ mod tests {
             })
         ));
         let mut longer = proof.clone();
-        longer.responses.push(Fr::one());
+        longer.responses.push(Fr::ONE);
         assert!(!verify(&rel, b"ctx", &longer));
         // non-canonical scalars: each one re-encoded as s + p, the same value modulo p
         for at in [0, 32, 64] {
@@ -627,7 +628,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(14);
         let (rel, w) = extension_statement(&mut rng);
         let proof = prove(&rel, &w, b"ctx", &mut rng).unwrap();
-        let (d1, d2) = (G1Projective::generator(), G2Projective::generator());
+        let (d1, d2) = (G1Projective::GENERATOR, G2Projective::GENERATOR);
         let rebuild = |g1: Vec<LinearEquation<G1Projective>>,
                        g2: Vec<LinearEquation<G2Projective>>,
                        gt: Vec<GtEquation<Bls12_381>>| {
@@ -653,7 +654,7 @@ mod tests {
             m[0].terms[k].2 += d2;
             mutated.push(("gt term Q", rebuild(g1.clone(), g2.clone(), m)));
             let mut m = gt.clone();
-            m[0].terms[k].3 += Fr::one();
+            m[0].terms[k].3 += Fr::ONE;
             mutated.push(("gt term coefficient", rebuild(g1.clone(), g2.clone(), m)));
         }
         for k in 0..gt[0].image.len() {
@@ -665,7 +666,7 @@ mod tests {
             mutated.push(("gt image Q", rebuild(g1.clone(), g2.clone(), m)));
         }
         // the same G_T value from other preimages: e(2P, Q/2) = e(P, Q)
-        let half = Fr::from(2u64).inverse().unwrap();
+        let half = Fr::from(2u64).invert().unwrap();
         let mut m = gt.clone();
         let (p, q, c) = m[0].image[0];
         m[0].image[0] = (p + p, q * half, c);

@@ -25,10 +25,8 @@
 
 use std::hint::black_box;
 
-use ark_bls12_381::{Fr, G1Projective};
-use ark_ff::UniformRand;
-use ark_serialize::CanonicalSerialize;
 use criterion::Criterion;
+use predicate_credential_system::curve::{G1Projective, PrimeGroup, Scalar as Fr, ScalarField};
 use predicate_credential_system::{
     hash::{Transcript, bls12_381::G1Hasher},
     kiprf::{self, ProtocolTag, prove_tag, verify_tag},
@@ -59,7 +57,7 @@ fn instance<T: ProtocolTag<G1>>(seed: u64) -> Instance<T> {
     let x0: Fr = transcript.challenge_scalar();
     let tag = T::setup(DOMAIN).expect("tag parameters");
     let key = tag.keygen(&mut rng);
-    let s = Fr::rand(&mut rng);
+    let s = Fr::uniform(&mut rng);
     let t = tag.eval(&key, &s).expect("defined evaluation");
     Instance { tag, x0, key, s, t }
 }
@@ -72,9 +70,9 @@ fn print_sizes<T: ProtocolTag<G1>>(name: &str, seed: u64) {
     println!("{name}");
     for (object, bytes) in [
         ("public parameters pp_Tag", i.tag.compressed_size()),
-        ("key K", i.key.compressed_size()),
-        ("evaluation point s", i.s.compressed_size()),
-        ("tag T", i.t.compressed_size()),
+        ("key K", i.key.to_le_vec().len()),
+        ("evaluation point s", i.s.to_le_vec().len()),
+        ("tag T", i.t.encoded().len()),
         ("tag proof (c, z), compact", proof.compact_size()),
     ] {
         println!("  {object:<34} {bytes:>5} B");

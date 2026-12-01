@@ -5,7 +5,6 @@
 //! while verifiers return `bool` and never panic on adversarial input. The variants below name
 //! the individual `⊥` cases so that callers and tests can tell them apart.
 
-use ark_ec::hashing::HashToCurveError;
 use ark_serialize::SerializationError;
 
 /// Every way an algorithm of this crate can output `⊥`.
@@ -129,6 +128,13 @@ pub enum Error {
     #[error("lattice backend error: {0}")]
     LatticeBackend(String),
 
+    // ----- UOV instantiation (feature `uov`) --------------------------------------------------
+    /// A failure inside the proof system of the UOV backend (`voleith`) that is not one of the
+    /// errors above, such as a grinding loop that found no admissible challenge (never observed).
+    #[cfg(feature = "uov")]
+    #[error("UOV backend error: {0}")]
+    UovBackend(String),
+
     // ----- encoding / hashing --------------------------------------------------------------
     /// An object handed to an algorithm contains a value that is NOT an element of the group its
     /// type stands for: a point that is not on the curve, or not in the prime-order subgroup
@@ -167,12 +173,6 @@ impl From<SerializationError> for Error {
     }
 }
 
-impl From<HashToCurveError> for Error {
-    fn from(e: HashToCurveError) -> Self {
-        Self::HashToCurve(e.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,8 +181,6 @@ mod tests {
     fn foreign_errors_convert() {
         let e: Error = SerializationError::InvalidData.into();
         assert!(matches!(e, Error::Serialization(_)));
-        let e: Error = HashToCurveError::MapToCurveError("no point".into()).into();
-        assert_eq!(e, Error::HashToCurve("no point".into()));
     }
 
     #[test]
