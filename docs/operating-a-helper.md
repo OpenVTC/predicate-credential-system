@@ -391,17 +391,17 @@ deployment, sessions and contact names. The lattice helper has more to look afte
   decoders bound every proof before they read it. The JSON decoders refuse a leaf longer than
   the text of the longest valid one of its role before they decode it, so the cost of parsing
   a message is linear in its length; bound the length of the whole text at your transport.
-* **Variable time.** Jali, the floating-point arithmetic and rejection loops of `SampPre`, and
-  `TrapGen` run in variable time. A requester can trigger `SampPre` on targets it influences;
-  keep the helper's timing out of reach of requesters where that matters.
-* **What is not covered.** No theorem of the paper covers this instantiation as implemented yet:
-  Jali's proofs are straight-line extractable, as the paper's theorem assumes an online
-  simulation-extractable NIZK, but Jali argues this extraction only as an outline in the
-  classical random-oracle model (and a helper built with the feature `lattice-plain` proves
-  with Fiat-Shamir, whose extraction rewinds), and the assumptions of `Σ-vSIS` are not estimated at
-  these parameters ($`k = 1 + \ell_r = 4`$ columns of $`B`$). The extraction of $`s \neq 0`$
-  rests on the lower-bound argument of §5.2.3 (the module docs of `pcreds::lattice::base`, "What
-  the paper asks of the parameters").
+* **Constant time.** With the feature `constant-time`, on by default, Jali 0.4.1 and
+  `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, `SampPre` and the
+  key generation included. A requester can trigger `SampPre` on targets it influences, so keep
+  the feature on wherever a requester can time the helper.
+* **The proofs.** Build the helper with the default lattice proofs, Katsumata's transform: the
+  feature `lattice-plain` gives shorter proofs without it, which lack the straight-line
+  extraction that the protocol needs.
+* **The assumptions at these parameters.** The assumptions of `Σ-vSIS` are not estimated at
+  these parameters ($`k = 1 + \ell_r = 4`$ columns of $`B`$). The extraction of $`s \neq 0`$ rests
+  on the lower-bound argument of §5.2.3 (the module docs of `pcreds::lattice::base`, "What the
+  paper asks of the parameters").
 
 ```rust
 use predicate_credential_system::{
@@ -453,9 +453,10 @@ contact names. Its helper is simpler to run than the lattice one:
   Limit the number of attestations per request all the same (`with_max_attestations`). Every
   proof of a kind has one length per variant, which the decoders and verifiers check before any
   other work: an attestation has 33,671 bytes (`Small`) or 48,324 (`Fast`).
-* **What is not covered.** No theorem of the paper covers this instantiation as implemented
-  ([Design notes](./design-notes.md#the-uov-instantiation-feature-uov)), and its timing was
-  screened on AArch64 only ([Constant-time behaviour](./constant-time.md)).
+* **Side channels.** Its timing was screened on an Apple M4 and an AMD EPYC, and Valgrind's
+  Memcheck finds no branch and no memory address that depends on a secret on x86-64
+  ([Constant-time behaviour](./constant-time.md),
+  [Design notes](./design-notes.md#the-uov-instantiation-feature-uov)).
 
 ```rust
 use predicate_credential_system::pcreds::{

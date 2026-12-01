@@ -93,7 +93,7 @@ ntru-trapdoor = { version = "=0.2.1", optional = true, default-features = false 
 # Jali exposes only a fixed-format SHAKE128 stream (`rand::ShakePrg`) and ntru-trapdoor only a
 # `hazmat` SHAKE256 without a stability promise.
 shake         = "0.1"
-# Optional (feature `uov`): the UOV signature scheme of the NIST round-3 specification
+# Optional (feature `uov`, on by default): the UOV signature scheme of the NIST round-3 specification
 # (quadric-uov, imported as `uov`: uov-Ip, byte compatible with the reference code) and the
 # VOLE-in-the-head proof system (voleith, the FAEST v2 building blocks with constraints of any
 # degree), behind the instantiation Σ-UOV + Tag_Hash. Unlike this crate, they use `unsafe` code,
@@ -190,7 +190,7 @@ name = "uov_probe"
 required-features = ["uov"]
 
 [features]
-default     = ["constant-time", "zeroize", "simd"]
+default     = ["constant-time", "zeroize", "simd", "uov"]
 # On by default: turn it off only where nobody who must not learn a secret can time the code
 # (README, "Constant time"). The constant-time measures that cost time. In the pairing-based
 # code, the constant-time multi-scalar multiplication of the sums with secret scalars
@@ -236,7 +236,7 @@ test-utils  = []
 serde       = ["dep:serde", "dep:multibase"]
 # The lattice zero-knowledge library Jali (github.com/etairi/jali), re-exported as `jali`.
 jali        = ["dep:jali"]
-# The post-quantum (lattice) instantiation: the backend `pcreds::lattice::LatticeBackend` with the
+# Off by default: the post-quantum (lattice) instantiation, the backend `pcreds::lattice::LatticeBackend` with the
 # credential base Σ-vSIS (`pcreds::lattice::base`), the tag `kiprf::LWR` (short-key Tag_LWR) and
 # the module `lattice`. Jali's `serde` loads the embedded parameter sets (`TboxParams::from_json`)
 # and exports the statements to Jali's parameter tool (`tools/lattice/sets/`). Its proofs are
@@ -245,7 +245,7 @@ jali        = ["dep:jali"]
 # holding a trapdoor of a key that the random oracle outputs recovers the witness from a single
 # proof, without rewinding. The pairing instantiation keeps plain Fiat–Shamir.
 lattice     = ["jali", "jali/serde", "dep:ntru-trapdoor", "dep:subtle", "dep:side-channel-toolkit"]
-# The post-quantum instantiation from multivariate signatures and hashes: the backend
+# On by default: the post-quantum instantiation from multivariate signatures and hashes, the backend
 # `pcreds::uov::UovBackend` with the credential base Σ-UOV (UOV uov-Ip signing a hash commitment
 # to `usk`), the tag `kiprf::TagHash` (SHAKE256) and VOLE-in-the-head proofs of the four relations
 # (`voleith`), in the variants `uov::Small` (FAEST-128s parameters) and `uov::Fast` (FAEST-128f).
@@ -254,7 +254,8 @@ uov         = ["dep:uov", "dep:voleith", "dep:subtle", "dep:side-channel-toolkit
 # ones, extracted by rewinding only. The proofs are 5.6 to 7.1 times shorter (`lattice::sets`).
 # The mode changes the lattice proofs, their bounds and the digest of the lattice `pp`, so every
 # party of a deployment builds with the same choice: the two builds refuse each other's parameters
-# and proofs. `lattice-extractable` overrides it.
+# and proofs. `lattice-extractable` overrides it. These proofs lack the straight-line extraction
+# that the protocol needs: the mode is for measurements, not for deployments.
 lattice-plain = ["lattice"]
 # The straight-line extractable proofs, which `lattice` proves by default since the plain mode
 # moved to `lattice-plain`, kept so that the commands of earlier versions build the same mode. It

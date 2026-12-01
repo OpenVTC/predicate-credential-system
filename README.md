@@ -95,7 +95,7 @@ triple is a
 |---|---|---|---|---|
 | `pcreds::pairing::PairingBackend<E, B, T>` | `B = PS` (`Σ-PS`, §5.2.1) or `BBS<H>` (`Σ-BBS`, §5.2.2) | `T = kiprf::DDH<G1, H>` (`Tag_DDH`, §5.1.1) or `kiprf::DY<G1, H>` (`Tag_DY`, §5.1.2) | generalized Schnorr proofs after the IETF CFRG drafts `draft-irtf-cfrg-sigma-protocols-04` and `draft-irtf-cfrg-fiat-shamir-04` | implemented, every pair, over BLS12-381 (`H = hash::bls12_381::G1Hasher`) |
 | `pcreds::lattice::LatticeBackend` | `Σ-vSIS` (§5.2.3) on an NTRU trapdoor | short-key `Tag_LWR` (§5.1.3) | Jali proofs (LNP22) with Katsumata's transform | implemented (feature `lattice`) |
-| `pcreds::uov::UovBackend<V>` | `Σ-UOV` (§5.2.4), a UOV signature (uov-Ip, round 3) on a hash commitment | `Tag_Hash` (§5.1.4), SHAKE256 | VOLE-in-the-head proofs (FAEST v2 building blocks, crate `voleith`), constraints of degree 16 (`V = Small`, `Fast`) or 2 (`SmallDegree2`, `FastDegree2`) | implemented (feature `uov`, crates quadric-uov and voleith) |
+| `pcreds::uov::UovBackend<V>` | `Σ-UOV` (§5.2.4), a UOV signature (uov-Ip, round 3) on a hash commitment | `Tag_Hash` (§5.1.4), SHAKE256 | VOLE-in-the-head proofs (FAEST v2 building blocks, crate `voleith`), constraints of degree 16 (`V = Small`, `Fast`) or 2 (`SmallDegree2`, `FastDegree2`) | implemented (feature `uov`, on by default, crates quadric-uov and voleith) |
 
 `pcreds::pairing::PairingProtocol<E, B, T>` is `Protocol<PairingBackend<E, B, T>>`. The paper's
 main instantiation is `Σ-PS` with `Tag_DDH`, i.e.
@@ -354,16 +354,16 @@ feature `jali`.
 | `print-trace` | no | Nested timings from `ark_std` (the lattice instantiation). |
 | `test-utils` | no | Test helpers: the INSECURE hash-to-group oracle `hash::testing` (known discrete logarithms). Never enable in a deployment. |
 | `jali` | no | Re-exports [Jali](https://github.com/etairi/jali) as `predicate_credential_system::jali`, the proof backend of the lattice instantiation. |
-| `lattice` | no | The post-quantum instantiation: the modules `lattice` and `pcreds::lattice` (`LatticeBackend`, `Σ-vSIS`), and `kiprf::LWR`. Its proofs use Katsumata's transform (Jali's extractable mode) with the embedded extraction sets. Enables `jali` (with Jali's `serde`, which loads the embedded parameter sets) and `ntru-trapdoor`. Jali and `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.4.1`, `ntru-trapdoor` `=0.2.1`). |
-| `lattice-plain` | no | Lattice proofs without Katsumata's transform, several times shorter. It changes the lattice proofs and the digest of the lattice `pp`, so every party of a deployment builds with the same choice, and the two builds refuse each other's parameters and proofs. Enables `lattice`. `lattice-extractable` overrides it. |
+| `lattice` | no | The post-quantum instantiation: the modules `lattice` and `pcreds::lattice` (`LatticeBackend`, `Σ-vSIS`), and `kiprf::LWR`. Its proofs use Katsumata's transform (Jali's extractable mode) by default, with the embedded extraction sets, which gives the straight-line extraction that the protocol needs. Enables `jali` (with Jali's `serde`, which loads the embedded parameter sets) and `ntru-trapdoor`. Jali and `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.4.1`, `ntru-trapdoor` `=0.2.1`). |
+| `lattice-plain` | no | Lattice proofs without Katsumata's transform, several times shorter, which lack the straight-line extraction that the protocol needs: for measurements, not for deployments. It changes the lattice proofs and the digest of the lattice `pp`, so every party of a deployment builds with the same choice, and the two builds refuse each other's parameters and proofs. Enables `lattice`. `lattice-extractable` overrides it. |
 | `lattice-extractable` | no | The proofs with Katsumata's transform that `lattice` makes by default, kept for the commands of earlier versions. Overrides `lattice-plain`, so a build with every feature uses the transform. Enables `lattice`. |
-| `uov` | no | The UOV instantiation: the module `pcreds::uov` (`UovBackend`, `Σ-UOV`) and `kiprf::TagHash`, on the crates quadric-uov (UOV signatures, round 3) and voleith (VOLE-in-the-head proofs on the FAEST v2 building blocks), from crates.io and pinned to one release each (`=0.1.0`). |
+| `uov` | yes | The UOV instantiation: the module `pcreds::uov` (`UovBackend`, `Σ-UOV`) and `kiprf::TagHash`, on the crates quadric-uov (UOV signatures, round 3) and voleith (VOLE-in-the-head proofs on the FAEST v2 building blocks), from crates.io and pinned to one release each (`=0.1.0`). |
 | `constant-time` | yes | On by default ([constant time](#constant-time)). The constant-time measures that cost time. In the pairing instantiation, the constant-time multi-scalar multiplication of the sums with secret scalars (off, the variable-time one). In the lattice instantiation, Arm's DIT around `Σ-vSIS`, `Tag_LWR` and every Jali proof (about 1 to 3 % of a proof on the M4, and with `parallel` the proof's threads too), and the features of the same name of Jali and `ntru-trapdoor` (about twice the time of Jali's sampler and of `SampPre` at the PCS set). In the UOV instantiation, Arm's DIT around its computations on secrets, the masked pivot search of its Gaussian elimination, the comparison of its secret keys without an early exit, and the products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (off, signing takes 16 to 24 % less time). The measures that cost nothing stay either way: comparisons in constant time, masked reductions, and the constant-time multiplications of `bls12_381_plus`. See [Constant-time behaviour](./docs/constant-time.md#the-features-constant-time-and-zeroize). |
 | `zeroize` | yes | The wiping that happens by itself: the secrets and temporaries of every instantiation on drop, the stack after UOV key generation, signing and proving, and the SHAKE sponges. Explicit calls of `zeroize` and the `Zeroizing` buffers that the API returns (the encodings of secrets) wipe either way. Forwarded to the features of the same name of Jali, `ntru-trapdoor`, quadric-uov, voleith and side-channel-toolkit. |
 
 The crate's dev-dependency on itself enables `test-utils`, `serde`, `jali`, `lattice` and `uov`,
-so `cargo test` compiles everything, and a normal build contains none of them (but the defaults
-`constant-time`, `zeroize` and `simd`). `cargo test` runs the suite in the default build, and
+so `cargo test` compiles everything, while a normal build contains, of these, `uov` alone, a
+default with `constant-time`, `zeroize` and `simd`. `cargo test` runs the suite in the default build, and
 `cargo test --features lattice-plain` with the shorter lattice proofs of that feature. The dev-dependency does not enable the
 default features itself, so that `cargo test --no-default-features --features uov,test-utils`
 tests the UOV instantiation with the three features off, and the same holds for the other
@@ -377,7 +377,7 @@ costs 5 % to 23 % in the pairing-based provers, 27 % in UOV's `BlindIssue` and a
 other UOV operations, and 22 % to 85 % in the lattice proofs ([the
 measurements](./docs/testing-and-benchmarks.md#the-cost-of-the-feature-constant-time-against-the-papers-table-2026-11-30)).
 Turn it off only where nobody who must not learn a secret can measure how long an operation
-takes, with `default-features = false, features = ["zeroize", "simd"]` where the crate is a
+takes, with `default-features = false, features = ["zeroize", "simd", "uov"]` where the crate is a
 dependency. Without it every instantiation computes the same outputs, in variable time. What it
 covers and how it was checked is in the [constant-time notes](./docs/constant-time.md).
 

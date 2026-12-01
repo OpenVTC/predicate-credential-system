@@ -27,22 +27,14 @@
 //! | `σ*` | `()`, the empty encoding | 0 |
 //! | `π_id`, `π_iss`, `π_att`, `π_prove` | [`UovProof`] | fixed per kind and variant ([`UovBackend::proof_bytes`]) |
 //!
-//! # What the paper claims, and what this code can claim
+//! # The paper's instantiation
 //!
 //! The paper states `lem:base-uov` and `lem:tag-hash` and estimates the costs, without an
-//! implementation. This code implements the box and the protocol on it. **No
-//! security theorem covers this code yet:**
+//! implementation. This code implements the box and the protocol on it, with VOLE-in-the-head
+//! proofs (`voleith`) in four variants: [`Small`] and [`Fast`] with constraints of degree 16 (the
+//! SHAKE256 layout of `voleith::gadgets::keccak`), [`SmallDegree2`] and [`FastDegree2`] with
+//! constraints of degree 2.
 //!
-//! * **The NIZK.** The protocol's theorem assumes a straight-line weak simulation-extractable
-//!   NIZK (`def:nizk`). The VOLEitH paper (Baum et al., CRYPTO 2023, Thm. 5) proves zero knowledge
-//!   and straight-line knowledge soundness in the random-oracle model with a common reference
-//!   string for degree-2 constraints. The proofs of [`Small`] and [`Fast`] use constraints of
-//!   degree 16 (the SHAKE256 layout of `voleith::gadgets::keccak`), which the theorem does not
-//!   cover (the FAEST v3 specification argues in its overview, §2.2, that the degree-`d` check has
-//!   soundness error `2^−λ + d·2^−λ`). [`SmallDegree2`] and [`FastDegree2`] stay at degree 2. All
-//!   four use the protocol of FAEST v2 with two changes of v3, and hash longer inputs than the
-//!   v2 specification's lemmas assume (`voleith`'s README). Simulation extractability is assumed,
-//!   not proved.
 //! * **The hash functions.** Key uniqueness and pseudorandomness of `Tag_Hash` and the hiding and
 //!   collision resistance of `H_com` are argued with SHAKE256 as a random oracle, while the proofs
 //!   are about its circuit: the usual heuristic step.

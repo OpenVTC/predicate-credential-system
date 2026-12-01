@@ -38,10 +38,12 @@
 //!
 //! # Side channels
 //!
-//! Performance comes first. The ring arithmetic of `ntru-trapdoor` uses masks, and `SampPre`
-//! keeps fn-dsa's isochronous sampler structure, but `SampPre`'s floating-point arithmetic and
-//! rejection loops, key generation and all of Jali (arithmetic, sampling, rejection, decoding)
-//! run in variable time.
+//! With the feature `constant-time`, on by default, Jali 0.4.1 and `ntru-trapdoor` 0.2.1 run in
+//! constant time as far as checked, as their documentation states: the samplers, the rejection
+//! tests, the products with secret polynomials, the arithmetic, the witness mapping, and the
+//! helper's key generation and the expansion of its key. This module's own reductions and
+//! comparisons of secrets use masks. Without the feature they run in variable time
+//! (docs/constant-time.md, "The lattice instantiation").
 
 pub mod oracles;
 pub mod ring;

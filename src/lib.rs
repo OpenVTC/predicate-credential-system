@@ -93,27 +93,20 @@
 //!
 //! ## Limitations
 //!
-//! * **Research artifact.** Not audited; see the README, "Security". Secret scalars are wiped
-//!   on drop where this crate owns them, but field elements are `Copy` and temporaries may stay
-//!   on the stack.
-//! * **Plain Fiat-Shamir.** The pairing proofs are Fiat-Shamir-compiled sigma protocols. In the
-//!   random-oracle model their knowledge extraction rewinds. The theorem of the paper assumes
-//!   straight-line extraction, which the paper proves for these proofs in the algebraic group
-//!   model with random oracles, under the conditions of its Appendix A ("Straight-line
-//!   extraction in the AGM"). The SNARK-based variant is out of scope.
-//! * **The post-quantum instantiation** (feature `lattice`) runs Jali, whose proofs are Jali's
-//!   straight-line extractable proofs (Katsumata's transform, an argument that Jali gives as an
-//!   outline in the classical random-oracle model), or with the feature `lattice-plain`
-//!   Fiat-Shamir proofs with extraction by rewinding, and whose arithmetic, sampling and decoding
-//!   run in variable time, as do `SampPre` and `TrapGen`. Its parameters meet the paper's base lemma
-//!   (the request pseudorandom under MLWE, `s ≠ 0` extracted exactly), but its one-more
-//!   assumption is not estimated at these parameters (`pcreds::lattice`, "What the paper claims,
-//!   and what this code can claim").
-//! * **The UOV instantiation** (feature `uov`) proves with VOLE-in-the-head on the FAEST v2
-//!   building blocks. Zero knowledge and straight-line knowledge soundness are proved for
-//!   degree-2 constraints (the variants `SmallDegree2`, `FastDegree2`), not for the degree 16 of
-//!   `Small` and `Fast`, and their simulation extractability is assumed (`pcreds::uov`, "What the
-//!   paper claims, and what this code can claim").
+//! * **Research artifact.** Not audited (the README, "Security notes and limitations"). Secret
+//!   scalars are wiped on drop where this crate owns them, but field elements are `Copy` and
+//!   temporaries may stay on the stack.
+//! * **The lattice instantiation** (feature `lattice`) proves by default with Jali's
+//!   straight-line extractable proofs (Katsumata's transform), which give the straight-line
+//!   extraction that the protocol needs. The feature `lattice-plain` gives shorter proofs without
+//!   the transform, for measurements, which lack it. The parameters meet the paper's base lemma
+//!   (the request pseudorandom under MLWE, `s ≠ 0` extracted exactly), and the one-more
+//!   assumption is not estimated at these parameters (`pcreds::lattice`, "The paper's
+//!   instantiation").
+//! * **The UOV instantiation** (feature `uov`, on by default) proves with VOLE-in-the-head on the
+//!   building blocks of FAEST v2 (`voleith`), with constraints of degree 16 in the variants
+//!   `Small` and `Fast` and of degree 2 in `SmallDegree2` and `FastDegree2`.
+//! * **Out of scope**: the SNARK-based variant.
 
 // docs.rs builds with `--cfg docsrs` on nightly: feature-gated items get an "Available on crate
 // feature …" badge. Stable builds never see the attribute.

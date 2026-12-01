@@ -79,7 +79,7 @@ jobs:
       # (`parallel` with the default `constant-time`).
       - run: cargo test -p predicate-credential-system --features parallel --lib lattice
 
-  # The default features (`constant-time`, `zeroize`, `simd`) all off, so this is the only job
+  # The default features (`constant-time`, `zeroize`, `simd`, `uov`) all off, so this is the only job
   # that builds the library with no features at all. The dev-dependency on itself (test-utils,
   # serde, jali, lattice and uov) means the test targets always pull those in regardless of this
   # flag. Scoped to the library: `demo/` has no features of its own.

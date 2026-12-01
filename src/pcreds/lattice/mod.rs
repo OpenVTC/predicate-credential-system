@@ -26,25 +26,17 @@
 //! | `σ*` | `()`, the empty encoding | 0 |
 //! | `π_id`, `π_att`, `π_iss`, `π_prove` | [`LatticeProof`] | 4 + `len(π)`; `len(π)` about 28.1, 87.4, 44.3 and 82.4 KB, in the extractable build ([`STRAIGHT_LINE`]) about 166.8, 495.9, 320.3 and 463.5 KB |
 //!
-//! # What the paper claims, and what this code can claim
+//! # The paper's instantiation
 //!
 //! The paper instantiates its theorem with `Σ-vSIS` and the short-key `Tag_LWR` "for
 //! parameters as in lem:base-vsis, lem:tag-lwr-short, under the one-more vSIS assumption and
 //! LWR, with the argument system [of §6.2.3] and the rounding errors of the tag clauses
-//! extracted exactly". This code implements the protocol box faithfully on that instantiation.
-//! **No security theorem covers this code yet:**
+//! extracted exactly". This code implements the protocol box on that instantiation.
 //!
-//! * **The NIZK.** The theorem assumes a straight-line weak simulation-extractable NIZK (Def.
-//!   `def:nizk`). The plain build (feature `lattice-plain`) compiles LNP22-style proofs with
-//!   Fiat–Shamir, whose extraction rewinds, and Jali's knowledge soundness under Fiat–Shamir is
-//!   not written out. In the default build ([`STRAIGHT_LINE`]) the proofs are Jali's straight-line
-//!   extractable proofs (Katsumata's transform). Jali's target for them has the form of
-//!   `def:nizk` with the context in the statement: in the classical random-oracle model, an
-//!   extractor that neither rewinds nor queries the oracle itself recovers, after simulated
-//!   proofs of true or false statements, a witness for every accepted proof whose statement and
-//!   context received no simulated proof. Jali gives that argument as an outline with the
-//!   status of each step and claims nothing in the quantum random-oracle model, so `def:nizk`
-//!   is targeted but not established for this instantiation either.
+//! * **The proofs.** By default they are Jali's straight-line extractable proofs (Katsumata's
+//!   transform, [`STRAIGHT_LINE`]), which give the straight-line extraction that the protocol
+//!   needs. The feature `lattice-plain` compiles shorter proofs without the transform, for
+//!   measurements: they lack that extraction.
 //! * **The parameters.** The request is pseudorandom under MLWE with $`\ell_r = 3`$ ternary
 //!   components of $`x_0`$ (lem:base-vsis (b)), and the proofs extract $`s \neq 0`$ (a two-sided
 //!   exact norm), with $`\mathcal V_{\mathsf{pp}} = R_q`$, the whole key space, as §5.2.3 states
@@ -90,9 +82,10 @@
 //!   ([`crate::pcreds::Policy::with_max_attestations`]); with the feature `parallel` the
 //!   attestations of a request are verified in parallel, in batches no wider than the rayon pool
 //!   ([`crate::pcreds::Protocol::evaluate_request`]).
-//! * **Side channels.** Performance comes first. Jali, `SampPre`'s floating-point arithmetic and
-//!   rejection loops, `TrapGen` and the rejection sampling of ternary polynomials run in variable
-//!   time ([`crate::lattice`], "Side channels").
+//! * **Side channels.** With the feature `constant-time`, on by default, Jali 0.4.1 and
+//!   `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, the helper's
+//!   key generation included, and Valgrind's Memcheck finds no branch and no address that depends
+//!   on a secret in the protocol (`tests/ct_valgrind.rs`, [`crate::lattice`], "Side channels").
 //!
 //! # Example
 //!
