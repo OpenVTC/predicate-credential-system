@@ -21,7 +21,7 @@
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hash2curve::ExpandMsgXmd;
-use sha2_0_11::Sha256;
+use sha2::Sha256;
 
 use super::{HashToGroup, domain_separation_tag, oracle_input};
 use crate::{

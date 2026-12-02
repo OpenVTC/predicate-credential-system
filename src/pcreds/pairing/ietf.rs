@@ -290,9 +290,7 @@ fn hash_to_curve_g1(msg: &[u8], dst: &[u8]) -> Result<G1Projective, Error> {
             actual: 0,
         });
     }
-    Ok(G1Projective::hash::<ExpandMsgXmd<sha2_0_11::Sha256>>(
-        msg, dst,
-    ))
+    Ok(G1Projective::hash::<ExpandMsgXmd<sha2::Sha256>>(msg, dst))
 }
 
 /// The generator derivation of the drafts with an explicit seed and tags: `v_0 =
