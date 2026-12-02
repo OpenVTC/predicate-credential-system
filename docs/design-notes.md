@@ -348,9 +348,12 @@ and one source could count as several. The verifiers also impose what the algebr
   transform. The interactive protocol, its simulator and its extractor are exposed so that tests
   can exercise them. Tests show algebraic facts on sampled instances, not the theorem.
 * **Secrets in memory.** Secrets owned by this crate are wiped on drop, but field elements are
-  `Copy` and temporaries may remain on the stack, and the multi-scalar multiplication of
-  `bls12_381_plus` (`PrimeGroup::multi_scalar_mul`) copies the scalars of a sum (masks, keys, as
-  signed digits) into heap buffers that it does not wipe.
+  `Copy` and temporaries may remain on the stack. With the feature `constant-time` (on by
+  default), the multi-scalar multiplication of `bls12_381_plus` (`PrimeGroup::multi_scalar_mul`)
+  wipes the signed digits it derives from the scalars of a sum (masks, keys) before it returns
+  (0.10.1, with `elliptic-curve-tools` 0.4.0). Without the feature, it is the variable-time
+  multiplication, which copies the scalars, their signed digits and, for a single term, their
+  wNAF form into heap buffers that it does not wipe.
 * **One helper key.** The verifiers take one `hvk`; rotation, threshold issuance, revocation and
   expiry are not implemented.
 * **`parallel`** verifies the attestations of a request in parallel (`evaluate_request`, in

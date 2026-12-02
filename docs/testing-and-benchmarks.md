@@ -354,7 +354,7 @@ first prints the SIZES of the objects it handles.
   `ntru-trapdoor` `=0.2.1`), and
   `lattice::JALI_VERSION` repeats Jali's version (a unit test keeps the two equal; it enters the
   digest of the lattice `pp`).
-  `affinidi-bbs` is pinned to `=0.3.3`, `bls12_381_plus` to `=0.10.0`, and `rand` stays 0.8 (the
+  `affinidi-bbs` is pinned to `=0.3.3`, `bls12_381_plus` to `=0.10.1`, and `rand` stays 0.8 (the
   crate's generators implement the rand_core 0.6 traits).
 * **Timings** depend on the machine, the compiler, the features (`parallel`) and the load:
   record them with `rustc --version`, the commit and the features, pin the benchmark to one core

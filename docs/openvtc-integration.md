@@ -72,7 +72,7 @@ Two consequences must be decided by the OpenVTC maintainers before any code is w
 - **Footprint.** Measured for an earlier version of this crate, on arkworks: added as a dependency
   of `openvtc-core`, it brought 13 new packages (the arkworks stack), no duplicate versions, and
   built without warnings. The `serde` feature adds no package, because `serde` and `multibase` are
-  already in their graph. The crate now uses `bls12_381_plus` 0.10.0 instead of arkworks' curve
+  already in their graph. The crate now uses `bls12_381_plus` 0.10.1 instead of arkworks' curve
   crates, while OpenVTC's `affinidi-bbs` 0.3.3 uses `bls12_381_plus` 0.8.18, so both versions
   would be in their graph. Not yet re-measured.
 - **Feature gate.** Put the integration behind a non-default cargo feature of `openvtc-core`,

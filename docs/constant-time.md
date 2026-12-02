@@ -175,6 +175,21 @@ passed it at four to ten times the measurements (its four rows at `DUDECT_SCALE=
 also at 10: max |t| between 1.5 and 2.3 at 8,000 to 80,000 measurements). The lattice rows did
 not change, as their code did not.
 
+Screened again on 2026-12-02, with `--features constant-time`, `bls12_381_plus` 0.10.0
+alternated with 0.10.1 (whose `elliptic-curve-tools` 0.4.0 wipes the digits of the
+multiplication), rustc 1.100.1, on AC power with a load average of 2.8 to 7.1. The sum of two
+terms in `G_1` passed all 10 runs. The sum of four terms flagged in 4 of 5 runs of 0.10.0 and in
+2 of 6 of 0.10.1 at `DUDECT_SCALE=4` (max |t| 6.4 to 9.0, always at the two lowest crops), and
+at scale 16 it passed on 0.10.0 (2.7) and flagged on 0.10.1 (7.4). With Arm's DIT set
+(`DUDECT_DIT=1`) it passed all 12 runs, 10 at scale 4 and 2 at scale 16 (max |t| 1.5 to 2.8),
+which ran after the others at a similar load. So the flags predate 0.10.1 and do not come from
+the wiping. They do not grow with the number of measurements as a steady dependence would, and
+DIT removed them in these runs. Two explanations fit: a dependence on the values (the fixed
+class's sparse scalars select the identity, whose `X` and `Z` coordinates are zero, in most
+additions), or the processor's history effect described under the method (the fixed class
+repeats its values). A screening with two fixed classes would tell them apart. Not resolved, and
+the pairing-based code does not set DIT.
+
 ## The features `constant-time` and `zeroize`
 
 `zeroize` and `constant-time` are both on by default in the PCS (README, "Constant time"). The
@@ -192,12 +207,14 @@ each (`jali?/constant-time`, `ntru-trapdoor?/constant-time`, and the same for `z
 
 In the pairing-based code, `constant-time` selects the constant-time multi-scalar multiplication
 for the sums with secret scalars (`PrimeGroup::multi_scalar_mul`). Without it they take the
-variable-time one, as the verifiers' public sums do. The single multiplications of
-`bls12_381_plus`, the inversions and the comparisons stay constant time either way. In the
-lattice instantiation it sets Arm's DIT around `Σ-vSIS` (key generation, `PrepareIssue`,
-`BlindIssue`, `Unblind`, `Verify`), the evaluation of `Tag_LWR` and the calling thread's part of
-every Jali proof (side-channel-toolkit's `dit`). The masked reductions and the comparisons in constant time
-of that code cost nothing and stay (the section "The lattice instantiation").
+variable-time one, as the verifiers' public sums do. That one leaves copies of the scalars on
+the heap, where the constant-time one wipes the signed digits it derives from them. The single
+multiplications of `bls12_381_plus`, the inversions and the comparisons stay constant time
+either way. In the lattice instantiation it sets Arm's DIT around `Σ-vSIS` (key generation,
+`PrepareIssue`, `BlindIssue`, `Unblind`, `Verify`), the evaluation of `Tag_LWR` and the calling
+thread's part of every Jali proof (side-channel-toolkit's `dit`). The masked reductions and the
+comparisons in constant time of that code cost nothing and stay (the section "The lattice
+instantiation").
 
 In the UOV instantiation, `constant-time` holds the measures that cost time: Arm's DIT in the
 guards of side-channel-toolkit's `dit`, the masked search for a pivot in the Gaussian elimination of signing, the comparison of two UOV
@@ -586,8 +603,11 @@ sample of `ScalarField::uniform`).
 - **Verification** recomputes the commitments of the proofs with the variable-time multi-scalar
   multiplication (wNAF for a single term). The rest of its cost is the pairings (1.1 times
   arkworks) and the hash to the curve (1.9 times).
-- **Secret digits in memory.** `sum_of_products` copies the scalars of a sum, recoded as signed
-  digits, into heap buffers that it does not wipe (module `curve`).
+- **Secret digits in memory.** With `constant-time`, `sum_of_products` wipes the signed digits it
+  derives from the scalars of a sum before it returns (`bls12_381_plus` 0.10.1, with
+  `elliptic-curve-tools` 0.4.0). Without it, the variable-time multiplication copies the scalars,
+  their signed digits and, for a single term, their wNAF form into heap buffers that it does not
+  wipe (module `curve`).
 - **Jali's prover and `ntru-trapdoor`** run in constant time as far as checked with the feature
   `constant-time` since Jali 0.4.1 and `ntru-trapdoor` 0.2.1, the helper's key generation and the
   expansion of its key included. Jali 0.4.0 branched on secrets in the bits of its witness

@@ -598,9 +598,9 @@ dependencies = [
 
 [[package]]
 name = "bls12_381_plus"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeda020c6b2db0a07b28ac79084080cb00bc14cb169b0d18f248bb9acb2876f4"
+checksum = "c104be2e1220b2c0598c55282a3b2ee1fd4baaa2484058f358aac31567c97681"
 dependencies = [
  "arrayref",
  "elliptic-curve 0.14.1",
@@ -1386,9 +1386,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve-tools"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a0d5e534f103b079a71ef1d66c6e62c89413f1b62709ca11f744429b4afe5b4"
+checksum = "3c49114008024aa67f44c7eda8e215326462df40dbd4a2875b1577e19d69b250"
 dependencies = [
  "elliptic-curve 0.14.1",
  "ff 0.13.1",
@@ -1397,6 +1397,7 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "serdect",
+ "zeroize",
 ]
 
 [[package]]
@@ -2827,7 +2828,7 @@ dependencies = [
  "affinidi-bbs",
  "ark-serialize",
  "ark-std",
- "bls12_381_plus 0.10.0",
+ "bls12_381_plus 0.10.1",
  "criterion",
  "ff 0.14.0",
  "group 0.14.0",

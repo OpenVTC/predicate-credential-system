@@ -358,7 +358,7 @@ feature `jali`.
 | `lattice-plain` | no | Lattice proofs without Katsumata's transform, several times shorter, which lack the straight-line extraction that the protocol needs: for measurements, not for deployments. It changes the lattice proofs and the digest of the lattice `pp`, so every party of a deployment builds with the same choice, and the two builds refuse each other's parameters and proofs. Enables `lattice`. `lattice-extractable` overrides it. |
 | `lattice-extractable` | no | The proofs with Katsumata's transform that `lattice` makes by default, kept for the commands of earlier versions. Overrides `lattice-plain`, so a build with every feature uses the transform. Enables `lattice`. |
 | `uov` | yes | The UOV instantiation: the module `pcreds::uov` (`UovBackend`, `Σ-UOV`) and `kiprf::TagHash`, on the crates quadric-uov (UOV signatures, round 3) and voleith (VOLE-in-the-head proofs on the FAEST v2 building blocks), from crates.io and pinned to one release each (`=0.1.0`). |
-| `constant-time` | yes | On by default ([constant time](#constant-time)). The constant-time measures that cost time. In the pairing instantiation, the constant-time multi-scalar multiplication of the sums with secret scalars (off, the variable-time one). In the lattice instantiation, Arm's DIT around `Σ-vSIS`, `Tag_LWR` and every Jali proof (about 1 to 3 % of a proof on the M4, and with `parallel` the proof's threads too), and the features of the same name of Jali and `ntru-trapdoor` (about twice the time of Jali's sampler and of `SampPre` at the PCS set). In the UOV instantiation, Arm's DIT around its computations on secrets, the masked pivot search of its Gaussian elimination, the comparison of its secret keys without an early exit, and the products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (off, signing takes 16 to 24 % less time). The measures that cost nothing stay either way: comparisons in constant time, masked reductions, and the constant-time multiplications of `bls12_381_plus`. See [Constant-time behaviour](./docs/constant-time.md#the-features-constant-time-and-zeroize). |
+| `constant-time` | yes | On by default ([constant time](#constant-time)). The constant-time measures that cost time. In the pairing instantiation, the constant-time multi-scalar multiplication of the sums with secret scalars, which also wipes the signed digits it derives from them (off, the variable-time one, which leaves copies of the scalars on the heap). In the lattice instantiation, Arm's DIT around `Σ-vSIS`, `Tag_LWR` and every Jali proof (about 1 to 3 % of a proof on the M4, and with `parallel` the proof's threads too), and the features of the same name of Jali and `ntru-trapdoor` (about twice the time of Jali's sampler and of `SampPre` at the PCS set). In the UOV instantiation, Arm's DIT around its computations on secrets, the masked pivot search of its Gaussian elimination, the comparison of its secret keys without an early exit, and the products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (off, signing takes 16 to 24 % less time). The measures that cost nothing stay either way: comparisons in constant time, masked reductions, and the constant-time multiplications of `bls12_381_plus`. See [Constant-time behaviour](./docs/constant-time.md#the-features-constant-time-and-zeroize). |
 | `zeroize` | yes | The wiping that happens by itself: the secrets and temporaries of every instantiation on drop, the stack after UOV key generation, signing and proving, and the SHAKE sponges. Explicit calls of `zeroize` and the `Zeroizing` buffers that the API returns (the encodings of secrets) wipe either way. Forwarded to the features of the same name of Jali, `ntru-trapdoor`, quadric-uov, voleith and side-channel-toolkit. |
 
 The crate's dev-dependency on itself enables `test-utils`, `serde`, `jali`, `lattice` and `uov`,
@@ -460,8 +460,10 @@ shows their LaTeX source. The guides are in [`docs/`](./docs/README.md).
 - **Research artifact.** Not audited. The pairing-based arithmetic is `bls12_381_plus`'s, which
   is constant time by design (the verifiers alone, on public data, use its variable-time
   multi-scalar multiplication), and a statistical timing screening of every pairing-based
-  operation with a secret finds no dependence on it (it found one in each on arkworks, before). A screening
-  is evidence, not a guarantee. With the feature `constant-time`, on by default, the lattice
+  operation with a secret finds no dependence on it (it found one in each on arkworks, before),
+  except intermittent flags of a multi-scalar multiplication on an Apple M4 when Arm's DIT is
+  not set ([constant-time notes](./docs/constant-time.md)). A screening is evidence, not a
+  guarantee. With the feature `constant-time`, on by default, the lattice
   instantiation's computations on secrets in Jali 0.4.1 and `ntru-trapdoor` 0.2.1 run in constant
   time as far as checked, the crate's own lattice code reduces and compares secrets with masks
   and sets Arm's DIT, and Valgrind's Memcheck finds no branch and no memory address that depends
@@ -496,9 +498,12 @@ shows their LaTeX source. The guides are in [`docs/`](./docs/README.md).
   attributes", threshold issuance, the SNARK-based variant.
 - **Zeroization.** Secrets owned by the crate are wiped on drop (`zeroize`), print as
   `<redacted>` and are not `Clone` (the credential excepted), but field elements are `Copy` and
-  temporaries may remain on the stack, and the multi-scalar multiplication of `bls12_381_plus`
-  copies the scalars of a sum (masks, keys, as signed digits) into heap buffers that it does not
-  wipe.
+  temporaries may remain on the stack. With the feature `constant-time`, on by default, the
+  multi-scalar multiplication of `bls12_381_plus` wipes the signed digits it derives from the
+  scalars of a sum (masks, keys) before it returns (0.10.1, with `elliptic-curve-tools` 0.4.0).
+  Without it, the sums with secret scalars take the variable-time multiplication, which copies the
+  scalars, their signed digits and, for a single term, their wNAF form into heap buffers that it
+  does not wipe.
 - **No unsafe code** in this crate: `#![forbid(unsafe_code)]`. Its dependencies use `unsafe` code
   where they need it: side-channel-toolkit for the instructions that set Arm's DIT, Valgrind's
   requests and the volatile writes that wipe memory, Jali and `ntru-trapdoor` for their vector

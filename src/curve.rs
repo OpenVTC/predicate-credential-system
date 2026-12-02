@@ -19,18 +19,26 @@
 //! scalar multiplication is double-and-add-always with constant-time selection, inversion is an
 //! addition chain, and the pairing has no branch on its inputs. A sum of products `Σ x_i · P_i`
 //! of two or more terms ([`PrimeGroup::multi_scalar_mul`]) is the library's `sum_of_products`, a
-//! Straus method (from `elliptic-curve-tools` 0.3) with signed digits in windows of 5 bits that
+//! Straus method (from `elliptic-curve-tools` 0.4) with signed digits in windows of 5 bits that
 //! reads every entry of its tables with a constant-time selection. From 128 terms on,
 //! `sum_of_products` switches to a Pippenger method that branches on the digits of the scalars,
 //! so this crate hands it at most 64 terms at a time. `benches/dudect.rs` screens multiplication
 //! and the multi-scalar multiplication in `G_1` and `G_2`, inversion and a pairing with a secret
-//! `G_1` input, and finds no dependence of the running time on the secret. Everything in this
+//! `G_1` input, and finds no dependence of the running time on the secret, except intermittent
+//! flags of the sum of four terms in `G_1` on an Apple M4 when Arm's DIT is not set
+//! (`docs/constant-time.md`, screened again on 2026-12-02). Everything in this
 //! module is constant time in secret scalars and points except decoding, whose inputs are public,
 //! [`Gt`]'s subgroup check, which runs on public input only, and
 //! [`PrimeGroup::multi_scalar_mul_vartime`], which is for public scalars only.
 //!
-//! The multi-scalar multiplication copies the scalars, as signed digits, into buffers of its own
-//! that it does not wipe: heap memory may keep values derived from secret scalars after a proof.
+//! With the feature `constant-time` (on by default), the multi-scalar multiplication wipes the
+//! signed digits it derives from the scalars, and clears its tables of multiples of the points,
+//! before it returns (`elliptic-curve-tools` 0.4.0, which `bls12_381_plus` 0.10.1 takes). Without
+//! the feature, [`PrimeGroup::multi_scalar_mul`] is [`PrimeGroup::multi_scalar_mul_vartime`],
+//! which copies the scalars into heap buffers that it does not wipe: `sum_of_products_vartime`
+//! copies the pairs of scalars and points and the signed digits of the scalars, and `group::Wnaf`
+//! (a single term) the wNAF form of the scalar. Heap memory may then keep values derived from
+//! secret scalars after a proof.
 //!
 //! # Encodings
 //!

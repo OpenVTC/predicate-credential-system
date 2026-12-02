@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.95.0"
 license = "MIT"
 # Original author of the research implementation this crate is forked from
-# (https://github.com/etairi/predicate-credential-system, base commit 1f78c82).
+# (https://github.com/etairi/predicate-credential-system, base commit 4521a8b).
 authors = ["Erkan Tairi"]
 description = "Rust implementation of predicate credentials (PCreds): the protocol of the ideal functionality F_PCreds, generic over its building blocks, with pairing-based (sigma-protocol), lattice-based (Jali) and multivariate (UOV with VOLE-in-the-head proofs) instantiations"
 readme = "README.md"
@@ -30,9 +30,11 @@ rustdoc-args = ["--html-in-header", "docs/katex-header.html", "--cfg", "docsrs"]
 # `bls12_381` whose operations are constant time unless noted (screened by benches/dudect.rs) and
 # which encodes G_T, which this crate's proofs hash. Pinned to one release: read the diff of a new
 # release before moving (one maintainer). 0.10.0 dropped `crypto-bigint` 0.5 (RUSTSEC-2026-0387).
+# 0.10.1 takes `elliptic-curve-tools` 0.4.0, whose constant-time multi-scalar multiplication wipes
+# the signed digits it derives from the scalars.
 # The crate is written against zkcrypto's `ff` and `group` 0.14 traits (module `curve`), which
-# 0.10.0 implements, so that another implementation of these traits can replace it.
-bls12_381_plus = "=0.10.0"
+# `bls12_381_plus` implements, so that another implementation of these traits can replace it.
+bls12_381_plus = "=0.10.1"
 ff            = { version = "0.14", default-features = false }
 group         = { version = "0.14", default-features = false, features = ["alloc"] }
 # RFC 9380 `expand_message_xmd` with SHA-256 for `bls12_381_plus`'s hash to G_1 and G_2, whose
