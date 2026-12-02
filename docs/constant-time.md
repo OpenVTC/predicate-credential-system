@@ -177,17 +177,18 @@ not change, as their code did not.
 
 ## The features `constant-time` and `zeroize`
 
-`zeroize` is on by default and `constant-time` is off, since it costs time (README, "Constant
-time"), in the PCS and in the crates of the UOV instantiation, quadric-uov (`uov`) and voleith, and they
-govern the code of every instantiation. The PCS forwards each to the
-two crates (`uov?/constant-time` and `voleith?/constant-time`, and the same for `zeroize`, which
-also enables `shake/zeroize` and the wiping on drop of side-channel-toolkit), and the crates
-depend on each other, on side-channel-toolkit and on `shake` without their default features, so that `--no-default-features` turns both
-off throughout and `--features constant-time` turns the measures on throughout. CI lints and
-tests the UOV instantiation with `constant-time` on and with both off. The releases of
-Jali and `ntru-trapdoor` that the PCS pins (0.4.1 and 0.2.1) have both features too, and the
-PCS forwards each (`jali?/constant-time`, `ntru-trapdoor?/constant-time`, and the same for
-`zeroize` and for `ctgrind`), with their default features off and Jali's `simd` on.
+`zeroize` and `constant-time` are both on by default in the PCS (README, "Constant time"). The
+crates of the UOV instantiation, quadric-uov (`uov`) and voleith, have both features too, with
+`constant-time` off by default there, and the features govern the code of every instantiation.
+The PCS forwards each to the two crates (`uov?/constant-time` and `voleith?/constant-time`, and
+the same for `zeroize`, which also enables `shake/zeroize` and the wiping on drop of
+side-channel-toolkit), and the crates depend on each other, on side-channel-toolkit and on
+`shake` without their default features, so that `--no-default-features` turns both off
+throughout and `--features constant-time` turns the measures on throughout. CI lints and tests
+the UOV instantiation with `constant-time` on and with both off. The releases of Jali and
+`ntru-trapdoor` that the PCS pins (0.4.1 and 0.2.1) have both features too, and the PCS forwards
+each (`jali?/constant-time`, `ntru-trapdoor?/constant-time`, and the same for `zeroize` and for
+`ctgrind`), with their default features off and Jali's `simd` on.
 
 In the pairing-based code, `constant-time` selects the constant-time multi-scalar multiplication
 for the sums with secret scalars (`PrimeGroup::multi_scalar_mul`). Without it they take the
@@ -340,7 +341,7 @@ OpenSSL and BoringSSL do.
 
 Most of the lattice instantiation's secret computations happen in Jali's prover and in
 `ntru-trapdoor`'s `SampPre`. With the releases that the PCS pins, Jali 0.4.1 and `ntru-trapdoor`
-0.2.1, and the feature `constant-time` (off by default), both run in constant time as far as
+0.2.1, and the feature `constant-time` (on by default here), both run in constant time as far as
 checked, as their documentation states (each crate's docs/security.md): the samplers, the
 rejection tests, the products with secret polynomials, the arithmetic, the witness mapping, and
 the helper's key generation and the expansion of its key. Before them, the witness mapping of
@@ -696,9 +697,10 @@ sample of `ScalarField::uniform`).
   Entries whose loads would leave the slice are now read from a padded copy, on NEON and SSSE3
   alike, and the tests of `uov` and `voleith` and the UOV tests of the PCS run clean under
   AddressSanitizer (`-Zsanitizer=address`, `aarch64-apple-darwin`).
-- **The release 0.3.0.** The feature `constant-time` is off by default, in the PCS and in the
-  workspace crates, since it costs time (README, "Constant time"): a build that relied on the
-  default runs in variable time unless it names the feature. The lattice instantiation moves to
+- **The release 0.3.0** of the research crate (etairi/predicate-credential-system). The feature
+  `constant-time` is off by default there, since it costs time. This crate turns it on by default
+  (README, "Constant time"): a build without the default features runs in variable time unless
+  it names the feature. The lattice instantiation moves to
   Jali 0.4.0 and `ntru-trapdoor` 0.2.0, whose SampPre has new outputs, and the digest of its `pp`
   changes with Jali's version. The hooks of the Valgrind check are side-channel-toolkit's, on
   mutable references, behind the feature `ctgrind` instead of `--cfg ct_valgrind`, and the check

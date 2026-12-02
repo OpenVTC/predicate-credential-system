@@ -227,7 +227,7 @@ profile, so no UOV test is ignored.
   `cargo test --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run`,
   then `valgrind --error-exitcode=1 --track-origins=yes` on the binary that cargo names (about
   6 minutes on one core of an AMD EPYC, the CI job `ct-valgrind`). It requires the feature
-  `constant-time` (off by default), which the command enables.
+  `constant-time` (on by default), which the command names anyway.
 * The crates of the UOV instantiation have their own suites in their repositories: the 900
   known-answer vectors of the UOV reference for quadric-uov (votura-io/quadric), and for voleith
   (votura-io/voleith) the vectors of faest-rs, proofs at several degrees with a cheating prover,
