@@ -284,7 +284,7 @@ impl fmt::Debug for UovPoint {
 
 /// Canonical encodings of the fixed-length types of `Tag_Hash` and of the point.
 macro_rules! raw_bytes_encoding {
-    ($ty:ty, $len:expr, $get:expr, $make:expr) => {
+    ($ty:ty, $len:expr, $get:expr, $zero:expr, $get_mut:expr) => {
         impl CanonicalSerialize for $ty {
             fn serialize_with_mode<W: Write>(
                 &self,
@@ -315,23 +315,40 @@ macro_rules! raw_bytes_encoding {
                 _compress: Compress,
                 _validate: Validate,
             ) -> Result<Self, SerializationError> {
-                let mut bytes = side_channel_toolkit::wipe::Secret::new([0u8; $len]);
-                reader.read_exact(bytes.as_mut())?;
-                let make: fn([u8; $len]) -> $ty = $make;
-                Ok(make(*bytes))
+                // Read straight into the value: going through a by-value array would leave an
+                // unwiped copy of a secret (`usk`) on the stack. A failed read drops the
+                // partly filled value, which wipes itself if it holds a secret.
+                let zero: fn() -> $ty = $zero;
+                let get_mut: fn(&mut $ty) -> &mut [u8; $len] = $get_mut;
+                let mut value = zero();
+                reader.read_exact(get_mut(&mut value))?;
+                Ok(value)
             }
         }
     };
 }
 
-raw_bytes_encoding!(UovPoint, POINT_BYTES, |p| &p.0, UovPoint);
+raw_bytes_encoding!(
+    UovPoint,
+    POINT_BYTES,
+    |p| &p.0,
+    || UovPoint([0; POINT_BYTES]),
+    |p| &mut p.0
+);
 raw_bytes_encoding!(
     HashTag,
     HashTag::BYTES,
     HashTag::as_bytes,
-    HashTag::from_bytes
+    || HashTag::from_bytes([0; HashTag::BYTES]),
+    |t| &mut t.0
 );
-raw_bytes_encoding!(HashTagKey, 16, HashTagKey::as_bytes, HashTagKey::from_bytes);
+raw_bytes_encoding!(
+    HashTagKey,
+    16,
+    HashTagKey::as_bytes,
+    || HashTagKey::from_bytes([0; 16]),
+    |k| &mut k.0
+);
 
 /// Bytes of the length prefix of the canonical encoding of a proof.
 const LENGTH_BYTES: usize = 4;

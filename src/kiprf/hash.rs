@@ -132,9 +132,10 @@ impl KIPRF for TagHash {
 
     /// A uniform 16-byte key, one request of the generator.
     fn keygen<R: RngCore + CryptoRng + ?Sized>(&self, rng: &mut R) -> HashTagKey {
-        let mut key = [0u8; KEY_BYTES];
-        rng.fill_bytes(&mut key);
-        HashTagKey(key)
+        // Filled in place, so that no unwiped copy of the key is left on the stack by the move.
+        let mut key = HashTagKey([0u8; KEY_BYTES]);
+        rng.fill_bytes(&mut key.0);
+        key
     }
 
     /// Defined everywhere.

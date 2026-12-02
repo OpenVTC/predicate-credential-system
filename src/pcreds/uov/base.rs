@@ -113,13 +113,6 @@ fn write_raw<W: Write>(mut writer: W, bytes: &[u8]) -> Result<(), SerializationE
     Ok(())
 }
 
-/// Reads exactly `N` bytes.
-fn read_raw<R: Read, const N: usize>(mut reader: R) -> Result<[u8; N], SerializationError> {
-    let mut out = [0u8; N];
-    reader.read_exact(&mut out)?;
-    Ok(out)
-}
-
 /// Implements the canonical encoding of a type that is a fixed-length byte string.
 macro_rules! fixed_bytes_encoding {
     ($ty:ty, $len:expr, $to:expr, $from:expr) => {
@@ -148,11 +141,14 @@ macro_rules! fixed_bytes_encoding {
 
         impl CanonicalDeserialize for $ty {
             fn deserialize_with_mode<R: Read>(
-                reader: R,
+                mut reader: R,
                 _compress: Compress,
                 _validate: Validate,
             ) -> Result<Self, SerializationError> {
-                let bytes = Secret::new(read_raw::<R, { $len }>(reader)?);
+                // Read straight into the wiped buffer: a by-value read would leave an unwiped
+                // copy of a secret encoding (`ρ`, the credential) on the stack.
+                let mut bytes = Secret::new([0u8; $len]);
+                reader.read_exact(&mut *bytes)?;
                 let from: fn(&[u8; $len]) -> Result<$ty, SerializationError> = $from;
                 from(&bytes)
             }
@@ -267,6 +263,9 @@ impl CanonicalDeserialize for UovVerificationKey {
 /// The helper's issuing key `sk`: the expanded UOV secret key (the specification's `sk_t`),
 /// stored as its 32-byte seed (the pkc-skc format) and expanded again when decoded (about
 /// 0.5 ms). Wiped on drop.
+// No `Drop` impl of its own: `uov::SecretKey` has one that wipes the seed, `O`, `P1` and `S`
+// (with `uov/zeroize`, which the feature `zeroize` turns on), so the drop glue of this wrapper
+// already wipes the key.
 #[derive(Clone, Zeroize)]
 pub struct UovSigningKey(SecretKey);
 
@@ -356,9 +355,10 @@ impl UovTape {
 
     /// A fresh `ρ`: one request of 16 bytes.
     pub fn sample<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Self {
-        let mut rho = [0u8; TAPE_BYTES];
-        rng.fill_bytes(&mut rho);
-        Self(rho)
+        // Filled in place, so that no unwiped copy of `ρ` is left on the stack by the move.
+        let mut tape = Self([0u8; TAPE_BYTES]);
+        rng.fill_bytes(&mut tape.0);
+        tape
     }
 
     /// The tape of 16 bytes.
@@ -389,9 +389,21 @@ fixed_bytes_encoding!(
 
 /// The pre-credential `σ̂ = (s, salt)`, the helper's UOV signature on `C`. Public to the helper,
 /// who made it, but to anyone else as secret as the credential, which holds the same `s`: wiped
-/// on drop. Encoding `s ‖ salt` (135 bytes, the signature format of the specification).
-#[derive(Clone, PartialEq, Eq)]
+/// on drop, and compared in constant time. Encoding `s ‖ salt` (135 bytes, the signature format
+/// of the specification).
+#[derive(Clone)]
 pub struct UovPreCredential(pub(crate) Signature);
+
+impl PartialEq for UovPreCredential {
+    /// Without an early exit, as for [`UovCredential`]: a derived comparison of the signature
+    /// would leak, through its timing, how much of the secret `s` two pre-credentials share.
+    /// The length of `s` is public (`n` of the parameter set).
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.s().ct_eq(other.0.s()) & self.0.salt().ct_eq(other.0.salt()))
+    }
+}
+
+impl Eq for UovPreCredential {}
 
 impl Drop for UovPreCredential {
     fn drop(&mut self) {

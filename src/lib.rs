@@ -20,7 +20,7 @@
 //! | §4.2 the relations `R_Tag`, `R_att`, `R_iss`, `R_Possess` and the proof contexts | [`pcreds::pairing::PairingBackend`], [`pcreds::Protocol::issuance_context`] and the other contexts |
 //! | §6 the sizes of attestations, requests and proofs | [`pcreds::codec`] (fixed-format encoding) |
 //! | §5.2.3 the post-quantum instantiation: `Σ-vSIS`, the short-key `Tag_LWR` (§5.1.3), lattice proofs (feature `lattice`) | `pcreds::lattice` (`LatticeBackend`, `base`), `kiprf::lwr`, `lattice` |
-//! | §5.2.4 the UOV instantiation: `Σ-UOV`, `Tag_Hash` (§5.1.4), VOLE-in-the-head proofs (feature `uov`) | `pcreds::uov` (`UovBackend`, `base`), `kiprf::hash`, the workspace crates `uov` and `voleith` |
+//! | §5.2.4 the UOV instantiation: `Σ-UOV`, `Tag_Hash` (§5.1.4), VOLE-in-the-head proofs (feature `uov`) | `pcreds::uov` (`UovBackend`, `base`), `kiprf::hash`, the crates `uov` (quadric-uov) and `voleith` |
 //!
 //! Supporting modules: [`error`] (every `⊥` of the paper is an [`Error`]) and
 //! [`serialization`] (the byte encoding of protocol objects, and JSON forms with the feature
@@ -29,8 +29,8 @@
 //! foundations of the post-quantum instantiation (the parameter set, the ring types, the random
 //! oracles and Jali's embedded parameter and extraction sets), and `pcreds::lattice` its backend.
 //! With the feature `uov`, `pcreds::uov` is the backend of the UOV instantiation, on the crates
-//! `uov` (UOV signatures) and `voleith` (VOLE-in-the-head proofs) of this repository's
-//! workspace.
+//! `uov` (UOV signatures, the crates.io package `quadric-uov`) and `voleith` (VOLE-in-the-head
+//! proofs), pinned crates.io dependencies.
 //!
 //! ## Getting started
 //!
