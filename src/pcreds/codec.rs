@@ -9,7 +9,7 @@
 //! | [`MembershipProof`] | `σ* ‖ π_prove` |
 //! | [`Reply`] | one byte (`0` Fail, `1` issued, `2` pre-credential), then `σ̂` |
 //!
-//! Every element is in the compressed canonical encoding of arkworks and is decoded WITH
+//! Every element is in its compressed canonical encoding ([`crate::curve`]) and is decoded WITH
 //! validation ([`crate::serialization`]); trailing bytes are rejected. A proof is written in the
 //! fixed format of its kind ([`Backend::serialize_proof_compact`]): the number of its responses
 //! is a constant of the instantiation, never a number taken from the wire.

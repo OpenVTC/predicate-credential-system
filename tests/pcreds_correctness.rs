@@ -47,14 +47,13 @@ mod common;
 
 use std::{cell::RefCell, rc::Rc};
 
-use ark_bls12_381::Fr;
-use ark_bn254::Bn254;
-use ark_ec::{PrimeGroup, pairing::Pairing};
-use ark_ff::{One, UniformRand, Zero};
 use ark_serialize::CanonicalSerialize;
 use common::{BBS, Bk, DDH, DY, E, G1, PS};
+use ff::Field;
+use group::Group;
 use predicate_credential_system::{
     Error,
+    curve::{Bls12_381, Pairing, PrimeGroup, Scalar as Fr, ScalarField, WireElement, WireScalar},
     hash::{HashToGroup, bls12_381::G1Hasher, testing::InsecureExponentHasher},
     kiprf::{self, ProtocolTag},
     pcreds::{
@@ -176,8 +175,8 @@ struct Sizes {
 /// element is in its compressed encoding (BLS12-381: `G_1` 48 B, `Z_p` 32 B; BN254: `G_1` 32 B,
 /// `Z_p` 32 B), and the tag `t`, `id_Q` and `Ĉ` are one `G_1` element each.
 fn expected_sizes<E: Pairing, B: BaseFacts>(k: usize) -> Sizes {
-    let g1 = E::G1::generator().compressed_size();
-    let fr = E::ScalarField::one().compressed_size();
+    let g1 = <E::G1 as PrimeGroup>::ENCODED_LEN;
+    let fr = <E::Scalar as ScalarField>::ENCODED_LEN;
     let attestation = g1 + B::SHOW_G1 * g1 + (1 + B::POSSESSION_RESPONSES) * fr;
     Sizes {
         attestation_request: g1 + (1 + IDENTIFIER_RESPONSES) * fr,
@@ -707,46 +706,41 @@ fn sizes_are_those_of_the_paper() {
     }
 }
 
-type BnG1 = <Bn254 as Pairing>::G1;
-type BnDDH = kiprf::DDH<BnG1, InsecureExponentHasher>;
-type BnDY = kiprf::DY<BnG1, InsecureExponentHasher>;
-type BnBBS = pairing::BBS<InsecureExponentHasher>;
+type TestDDH = kiprf::DDH<G1, InsecureExponentHasher>;
+type TestDY = kiprf::DY<G1, InsecureExponentHasher>;
+type TestBBS = pairing::BBS<InsecureExponentHasher>;
 
-/// The code is generic over the pairing: the whole correctness flow, with chaining, over BN254
-/// for the four pairs (the INSECURE test oracle behind `htag`, the generator of `Tag_DY` and the
-/// generators of `Σ-BBS`).
+/// The code is generic over the hash-to-group oracle: the whole correctness flow, with chaining,
+/// for the four pairs with the INSECURE test oracle behind `htag`, the generator of `Tag_DY` and
+/// the generators of `Σ-BBS`. (Earlier versions also ran it over BN254, a second pairing of
+/// arkworks. This crate now implements BLS12-381 only, `crate::curve`.)
 #[test]
-fn round_trips_over_a_second_pairing_engine() {
+fn round_trips_with_another_hash_to_group_oracle() {
     let runs = [
         (
-            correctness_flow::<Bn254, PS, BnDDH>(b"pcreds/bn254/ps+ddh", 0xb254_0001, 2),
-            expected_sizes::<Bn254, PS>(2),
+            correctness_flow::<Bls12_381, PS, TestDDH>(b"pcreds/oracle/ps+ddh", 0xb254_0001, 2),
+            expected_sizes::<Bls12_381, PS>(2),
         ),
         (
-            correctness_flow::<Bn254, PS, BnDY>(b"pcreds/bn254/ps+dy", 0xb254_0002, 2),
-            expected_sizes::<Bn254, PS>(2),
+            correctness_flow::<Bls12_381, PS, TestDY>(b"pcreds/oracle/ps+dy", 0xb254_0002, 2),
+            expected_sizes::<Bls12_381, PS>(2),
         ),
         (
-            correctness_flow::<Bn254, BnBBS, BnDDH>(b"pcreds/bn254/bbs+ddh", 0xb254_0003, 2),
-            expected_sizes::<Bn254, BnBBS>(2),
+            correctness_flow::<Bls12_381, TestBBS, TestDDH>(
+                b"pcreds/oracle/bbs+ddh",
+                0xb254_0003,
+                2,
+            ),
+            expected_sizes::<Bls12_381, TestBBS>(2),
         ),
         (
-            correctness_flow::<Bn254, BnBBS, BnDY>(b"pcreds/bn254/bbs+dy", 0xb254_0004, 1),
-            expected_sizes::<Bn254, BnBBS>(1),
+            correctness_flow::<Bls12_381, TestBBS, TestDY>(b"pcreds/oracle/bbs+dy", 0xb254_0004, 1),
+            expected_sizes::<Bls12_381, TestBBS>(1),
         ),
     ];
     for (measured, expected) in runs {
         assert_eq!(measured, expected);
     }
-    // BN254 (G_1: 32 B compressed, Z_p: 32 B): |att| = 3·32 + 3·32 for Σ-PS, 4·32 + 8·32 for
-    // Σ-BBS.
-    assert_eq!(
-        (
-            expected_sizes::<Bn254, PS>(2).attestation,
-            expected_sizes::<Bn254, BnBBS>(2).attestation
-        ),
-        (192, 384)
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -924,7 +918,8 @@ where
     );
     assert!(!net.pcreds.verify_attestation(&net.hvk, r.id(), &att));
     assert_eq!(
-        net.pcreds.check_attestation(&net.hvk, &E::G1::zero(), &att),
+        net.pcreds
+            .check_attestation(&net.hvk, &WireElement(E::G1::identity()), &att),
         Err(Error::InvalidTag)
     );
 
@@ -953,11 +948,11 @@ where
     );
 
     // One component of an attestation changed: Q rejects it, and the helper does not count it.
-    let one = E::ScalarField::one();
+    let one = E::Scalar::ONE;
     let mut moved = att.clone();
-    moved.tag += E::G1::generator();
+    moved.tag.0 += E::G1::generator();
     let mut identity = att.clone();
-    identity.tag = E::G1::zero();
+    identity.tag = WireElement(E::G1::identity());
     let mut other_show = att.clone();
     other_show.show = other_source.show.clone();
     let mut challenge = att.clone();
@@ -1054,7 +1049,7 @@ where
             .err(),
         Some(Error::InvalidProof)
     );
-    forged.id = E::G1::zero();
+    forged.id = WireElement(E::G1::identity());
     assert_eq!(
         net.pcreds
             .receive_attestation_request(&net.hvk, &forged, ssid, contact)
@@ -1062,7 +1057,7 @@ where
         Some(Error::InvalidTag)
     );
     let mut forged = request.clone();
-    forged.proof.challenge += E::ScalarField::one();
+    forged.proof.challenge += E::Scalar::ONE;
     assert!(
         !net.pcreds
             .verify_attestation_request(&net.hvk, &forged, ssid, contact)
@@ -1135,7 +1130,7 @@ where
     );
     // ... to the list of attestations: one dropped, two swapped, one replaced, one appended, all
     // removed ...
-    let one = E::ScalarField::one();
+    let one = E::Scalar::ONE;
     let mut variants = Vec::new();
     let mut variant = message.clone();
     variant.attestations.pop();
@@ -1176,7 +1171,7 @@ where
     }
     // id_Q ∈ T is checked first.
     let mut variant = message.clone();
-    variant.id = E::G1::zero();
+    variant.id = WireElement(E::G1::identity());
     assert_eq!(
         net.try_evaluate(&variant, &ssid).err(),
         Some(Error::InvalidTag)
@@ -1189,11 +1184,11 @@ where
         net.pcreds.params(),
         net.hvk.vk(),
         &message.request,
-        &message.id,
-        net.hvk.identifier_point(),
+        &message.id.0,
+        &net.hvk.identifier_point().0,
     )
     .expect("R_iss");
-    let witness = [*q.expose_key(), *state.expose_tape()];
+    let witness = [q.expose_key().0, state.expose_tape().0];
     let mut bogus = message.clone();
     bogus.proof = fiat_shamir::prove(&relation, &witness, b"a context of my own", &mut net.rng)
         .expect("the witness satisfies R_iss");
@@ -1401,7 +1396,7 @@ where
         Err(Error::InvalidProof)
     );
     let mut tampered = proof.clone();
-    tampered.proof.challenge += E::ScalarField::one();
+    tampered.proof.challenge += E::Scalar::ONE;
     assert!(!net.pcreds.verify(&net.hvk, b"hello", &tampered));
     let mut tampered = proof.clone();
     tampered.proof.responses.pop();
@@ -1518,7 +1513,7 @@ where
     );
     // Refused before any verification: with π_iss and every attestation broken, the answer is
     // the same ...
-    let one = E::ScalarField::one();
+    let one = E::Scalar::ONE;
     let mut broken = five.clone();
     broken.proof.challenge += one;
     for att in &mut broken.attestations {
@@ -1573,9 +1568,9 @@ where
     let b = net.attestation(&members[1], &q);
     let c_for_r = net.attestation(&members[2], &r);
     let mut b_broken = b.clone();
-    b_broken.proof.challenge += E::ScalarField::one();
+    b_broken.proof.challenge += E::Scalar::ONE;
     let mut outside_t = b.clone();
-    outside_t.tag = E::G1::zero();
+    outside_t.tag = WireElement(E::G1::identity());
     let (t_a, t_b) = (a.tag, b.tag);
     assert_eq!(a_again.tag, t_a);
 
@@ -2087,6 +2082,47 @@ mod lattice {
     }
 }
 
+/// The backend-generic tests of this suite at the UOV instantiation, in both variants (feature
+/// `uov`, proofs of milliseconds).
+#[cfg(feature = "uov")]
+mod uov {
+    use predicate_credential_system::pcreds::uov::{Fast, Small, UovBackend};
+
+    use super::*;
+
+    #[test]
+    fn root_admission_uov() {
+        root_admission::<UovBackend<Small>>(b"pcreds/root/uov", 0x2001_0201);
+        root_admission::<UovBackend<Fast>>(b"pcreds/root/uov-fast", 0x2001_0202);
+    }
+
+    #[test]
+    fn self_attestation_uov() {
+        self_attestation::<UovBackend<Fast>>(b"pcreds/self/uov", 0x5e1f_0201);
+    }
+
+    #[test]
+    fn delayed_reply_uov() {
+        delayed_reply::<UovBackend<Fast>>(b"pcreds/delayed/uov", 0xde1a_0201);
+    }
+
+    #[test]
+    fn helper_restarts_uov() {
+        helper_restarts::<UovBackend<Small>>(b"pcreds/restart/uov", 0x4e57_0201);
+    }
+
+    #[test]
+    fn failing_store_uov() {
+        failing_store::<UovBackend<Fast>>(b"pcreds/failing-store/uov", 0xf5f5_0201);
+    }
+
+    #[test]
+    fn shared_store_and_lost_race_uov() {
+        shared_store::<UovBackend<Fast>>(b"pcreds/shared-store/uov", 0x5a5a_0201);
+        lost_race::<UovBackend<Fast>>(b"pcreds/lost-race/uov", 0x1a5e_0201);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Setup: received public parameters, deployments
 // ---------------------------------------------------------------------------------------------
@@ -2164,7 +2200,7 @@ fn received_public_parameters_must_be_the_derived_ones() {
             hr: base.hr,
         },
         BBSParams {
-            h0: G1::zero(),
+            h0: G1::IDENTITY,
             ..base.clone()
         },
     ] {
@@ -2427,7 +2463,7 @@ fn tag_dy_undefined<B: Base<E> + BaseFacts>(label: &[u8], seed: u64) {
     let mut net = Net::<Bk<B, DY>>::new(label, 1, seed);
     let x0 = *net.hvk.identifier_point();
     assert_eq!(
-        net.pcreds.user(&net.hvk, -x0).err(),
+        net.pcreds.user(&net.hvk, WireScalar(-x0.0)).err(),
         Some(Error::UndefinedTag)
     );
 
@@ -2439,7 +2475,7 @@ fn tag_dy_undefined<B: Base<E> + BaseFacts>(label: &[u8], seed: u64) {
     assert_ne!(xq, x0, "H_req has values in X \\ {{x_0}}");
     let unlucky = net
         .pcreds
-        .user(&net.hvk, -xq)
+        .user(&net.hvk, WireScalar(-xq.0))
         .expect("x_Q ≠ x_0: −x_Q is a key");
     let unlucky = net.admit_root(unlucky);
     let ssid = net.ssid();
@@ -2484,11 +2520,11 @@ fn tag_dy_attester_at_its_undefined_point() {
         .pcreds
         .recipient_point(net.hvk.vk(), q.id())
         .expect("x_Q");
-    let user = net.pcreds.user(&net.hvk, -xq).expect("a key");
+    let user = net.pcreds.user(&net.hvk, WireScalar(-xq.0)).expect("a key");
     let attester = net.admit_root(user);
     net.attestation(&attester, &q);
     assert_eq!(
-        net.pcreds.user(&net.hvk, Fr::zero()).err(),
+        net.pcreds.user(&net.hvk, WireScalar(Fr::ZERO)).err(),
         Some(Error::UndefinedTag)
     );
 }
@@ -2539,16 +2575,16 @@ fn unblind_rejects_garbage_pre_credentials() {
     garbage_pre_credentials::<PS, DDH>(b"pcreds/garbage/ps", 0x6a2b_0001, |genuine, rng| {
         vec![
             PSPair {
-                s1: G1::rand(rng),
-                s2: G1::rand(rng),
+                s1: G1::uniform(rng),
+                s2: G1::uniform(rng),
             },
             PSPair {
-                s1: G1::zero(),
-                s2: G1::zero(),
+                s1: G1::IDENTITY,
+                s2: G1::IDENTITY,
             },
             PSPair {
                 s1: genuine.s1,
-                s2: genuine.s2 + G1::generator(),
+                s2: genuine.s2 + G1::GENERATOR,
             },
             PSPair {
                 s1: genuine.s1 * Fr::from(2u64),
@@ -2559,19 +2595,19 @@ fn unblind_rejects_garbage_pre_credentials() {
     garbage_pre_credentials::<BBS, DY>(b"pcreds/garbage/bbs", 0x6a2b_0002, |genuine, rng| {
         vec![
             BBSPreCredential {
-                a: G1::rand(rng),
-                e: Fr::rand(rng),
+                a: G1::uniform(rng),
+                e: Fr::uniform(rng),
             },
             BBSPreCredential {
-                a: G1::zero(),
-                e: Fr::zero(),
+                a: G1::IDENTITY,
+                e: Fr::ZERO,
             },
             BBSPreCredential {
                 a: genuine.a,
-                e: genuine.e + Fr::one(),
+                e: genuine.e + Fr::ONE,
             },
             BBSPreCredential {
-                a: genuine.a + G1::generator(),
+                a: genuine.a + G1::GENERATOR,
                 e: genuine.e,
             },
         ]
@@ -2595,7 +2631,7 @@ fn issuance_states_are_per_request() {
             net.pcreds
                 .params()
                 .base
-                .b(q.expose_key(), state.expose_tape())
+                .b(&q.expose_key().0, &state.expose_tape().0)
         );
     }
     assert_eq!(format!("{state_1:?}"), "IssuanceState(<redacted>)");
@@ -2618,6 +2654,6 @@ fn issuance_states_are_per_request() {
     let (_, message, state) = net.request(&q, Vec::new());
     assert_eq!(
         message.request.0,
-        G1::generator() * state.expose_tape() + net.hvk.vk().y1 * q.expose_key()
+        G1::GENERATOR * state.expose_tape().0 + net.hvk.vk().y1 * q.expose_key().0
     );
 }

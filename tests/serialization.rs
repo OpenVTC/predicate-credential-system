@@ -30,13 +30,10 @@ mod common;
 
 use core::fmt::Debug;
 
-use ark_bls12_381::{Fq, Fq2, Fr, G1Affine, G2Affine};
-use ark_ec::{AffineRepr, PrimeGroup};
-use ark_ff::{BigInteger, One, PrimeField, Zero};
-use ark_serialize::CanonicalSerialize;
 use common::{BBS, BaseTest, Bk, DDH, DY, Deployment, E, G1, G2, PS, random_proof};
 use predicate_credential_system::{
     Error,
+    curve::{G1Affine, G1Projective, G2Affine, PrimeGroup, Scalar as Fr, ScalarField, WireElement},
     kiprf::ProtocolTag,
     pcreds::{
         Attestation, AttestationRequest, Backend, Credential, CredentialRequest, Decision,
@@ -392,13 +389,18 @@ fn wiped(encoding: Result<Zeroizing<Vec<u8>>, Error>) -> Zeroizing<Vec<u8>> {
 // Malformed encodings of group elements
 // ---------------------------------------------------------------------------------------------
 
-/// The big-endian bytes of an element of `F_q`.
-fn be(x: &Fq) -> Vec<u8> {
-    x.into_bigint().to_bytes_be()
+/// The base-field modulus `q` of BLS12-381, big-endian in 48 bytes.
+const Q_BE: &str = "1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
+
+/// The abscissa `k ∈ F_q` (a small integer), big-endian in 48 bytes.
+fn small(k: u64) -> Vec<u8> {
+    let mut out = vec![0u8; G1_BYTES];
+    out[G1_BYTES - 8..].copy_from_slice(&k.to_be_bytes());
+    out
 }
 
-/// The compressed encoding of an abscissa in the format arkworks writes for BLS12-381 (the
-/// zcash format): big-endian (for `G_2`, `x = c_0 + c_1 u` as `c_1 ‖ c_0`), with the compression
+/// The compressed encoding of an abscissa in the zcash format (which this crate writes for
+/// BLS12-381): big-endian (for `G_2`, `x = c_0 + c_1 u` as `c_1 ‖ c_0`), with the compression
 /// flag `0x80` and, for the larger of the two ordinates, the sign flag `0x20` in the first byte.
 fn with_flags(mut bytes: Vec<u8>, largest: bool) -> Vec<u8> {
     bytes[0] |= 0x80 | if largest { 0x20 } else { 0 };
@@ -407,29 +409,33 @@ fn with_flags(mut bytes: Vec<u8>, largest: bool) -> Vec<u8> {
 
 /// The encoding of the identity of `G_1`: the compression and infinity flags, then zeros.
 fn identity_g1() -> Vec<u8> {
-    G1Affine::identity().to_bytes().expect("identity")
+    G1Affine::identity().to_compressed().to_vec()
 }
 
 /// 48-byte strings that a validated decoder of a compressed `G_1` element must refuse, each
 /// with its defect.
 fn malformed_g1() -> Vec<(&'static str, Vec<u8>)> {
-    let g = G1Affine::generator();
-    // control: `with_flags` writes what arkworks writes
-    let largest = G1Affine::get_point_from_x_unchecked(g.x, true) == Some(g);
-    assert_eq!(with_flags(be(&g.x), largest), g.to_bytes().unwrap());
+    let g = G1Affine::generator().to_compressed();
+    // control: `with_flags` writes what the encoder writes
+    let mut x = g.to_vec();
+    x[0] &= 0x1f;
+    assert_eq!(with_flags(x, g[0] & 0x20 != 0), g.to_vec());
+    let decode = |bytes: &[u8]| {
+        Option::<G1Affine>::from(G1Affine::from_compressed_unchecked(
+            bytes.try_into().unwrap(),
+        ))
+    };
     // an abscissa with x³ + 4 not a square in F_q: no point of E(F_q) has it
     let off_curve = (1u64..)
-        .map(Fq::from)
-        .find(|x| G1Affine::get_point_from_x_unchecked(*x, false).is_none())
+        .find(|k| decode(&with_flags(small(*k), false)).is_none())
         .expect("an abscissa off the curve");
     // a point of E(F_q) outside the subgroup of order r (the cofactor of G_1 is not 1)
     let outside = (1u64..)
-        .filter_map(|x| G1Affine::get_point_from_x_unchecked(Fq::from(x), false))
-        .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        .map(|k| with_flags(small(k), false))
+        .find(|bytes| decode(bytes).is_some_and(|p| !bool::from(p.is_torsion_free())))
         .expect("a point outside the subgroup");
-    assert!(outside.is_on_curve());
-    let mut uncompressed = Vec::new();
-    g.serialize_uncompressed(&mut uncompressed).unwrap();
+    assert!(bool::from(decode(&outside).unwrap().is_on_curve()));
+    let uncompressed = G1Affine::generator().to_uncompressed();
     let identity = identity_g1();
     let mut identity_with_x = identity.clone();
     identity_with_x[G1_BYTES - 1] = 1;
@@ -446,46 +452,42 @@ fn malformed_g1() -> Vec<(&'static str, Vec<u8>)> {
         ),
         (
             "an abscissa off the curve",
-            with_flags(be(&off_curve), false),
+            with_flags(small(off_curve), false),
         ),
         (
             "an abscissa off the curve, other sign",
-            with_flags(be(&off_curve), true),
+            with_flags(small(off_curve), true),
         ),
-        (
-            "the abscissa q",
-            with_flags(Fq::MODULUS.to_bytes_be(), false),
-        ),
+        ("the abscissa q", with_flags(hex_bytes(Q_BE), false)),
         ("the abscissa 2^381 - 1", all_ones),
         ("the infinity flag with x != 0", identity_with_x),
         ("the infinity flag with the sign flag", identity_with_sign),
-        (
-            "on the curve, outside the prime-order subgroup",
-            outside.to_bytes().unwrap(),
-        ),
+        ("on the curve, outside the prime-order subgroup", outside),
     ]
 }
 
 /// 96-byte strings that a validated decoder of a compressed `G_2` element must refuse.
 fn malformed_g2() -> Vec<(&'static str, Vec<u8>)> {
-    let g = G2Affine::generator();
-    let largest = G2Affine::get_point_from_x_unchecked(g.x, true) == Some(g);
-    assert_eq!(
-        with_flags([be(&g.x.c1), be(&g.x.c0)].concat(), largest),
-        g.to_bytes().unwrap()
-    );
-    let x = |k: u64| Fq2::new(Fq::from(k), Fq::zero());
+    let g = G2Affine::generator().to_compressed();
+    let mut x = g.to_vec();
+    x[0] &= 0x1f;
+    assert_eq!(with_flags(x, g[0] & 0x20 != 0), g.to_vec());
+    // x = k + 0·u: c_1 = 0, then c_0 = k
+    let abscissa = |k: u64| [vec![0u8; G1_BYTES], small(k)].concat();
+    let decode = |bytes: &[u8]| {
+        Option::<G2Affine>::from(G2Affine::from_compressed_unchecked(
+            bytes.try_into().unwrap(),
+        ))
+    };
     let off_curve = (1u64..)
-        .map(x)
-        .find(|x| G2Affine::get_point_from_x_unchecked(*x, false).is_none())
+        .find(|k| decode(&with_flags(abscissa(*k), false)).is_none())
         .expect("an abscissa off the curve");
     let outside = (1u64..)
-        .filter_map(|k| G2Affine::get_point_from_x_unchecked(x(k), false))
-        .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        .map(|k| with_flags(abscissa(k), false))
+        .find(|bytes| decode(bytes).is_some_and(|p| !bool::from(p.is_torsion_free())))
         .expect("a point outside the subgroup");
-    assert!(outside.is_on_curve());
-    let mut uncompressed = Vec::new();
-    g.serialize_uncompressed(&mut uncompressed).unwrap();
+    assert!(bool::from(decode(&outside).unwrap().is_on_curve()));
+    let uncompressed = G2Affine::generator().to_uncompressed();
     vec![
         ("all zero: no compression flag", vec![0; G2_BYTES]),
         (
@@ -494,13 +496,18 @@ fn malformed_g2() -> Vec<(&'static str, Vec<u8>)> {
         ),
         (
             "an abscissa off the curve",
-            with_flags([be(&off_curve.c1), be(&off_curve.c0)].concat(), false),
+            with_flags(abscissa(off_curve), false),
         ),
-        (
-            "on the curve, outside the prime-order subgroup",
-            outside.to_bytes().unwrap(),
-        ),
+        ("on the curve, outside the prime-order subgroup", outside),
     ]
+}
+
+/// Lower-case hexadecimal to bytes.
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 /// `bytes` with `replacement` written at `at`.
@@ -965,11 +972,11 @@ fn sizes<B: Format, T: TagFormat>(label: &[u8], seed: u64) {
 ///   = 400; `|cred|` = `(A, e, ρ)` = 112.
 #[test]
 fn compact_sizes_are_the_papers() {
-    let g1 = G1::generator();
-    let g2 = G2::generator();
-    assert_eq!(g1.compressed_size(), G1_BYTES);
-    assert_eq!(g2.compressed_size(), G2_BYTES);
-    assert_eq!(Fr::one().compressed_size(), ZP_BYTES);
+    let g1 = G1::GENERATOR;
+    let g2 = G2::GENERATOR;
+    assert_eq!(g1.encoded().len(), G1_BYTES);
+    assert_eq!(g2.encoded().len(), G2_BYTES);
+    assert_eq!(Fr::ONE.to_le_vec().len(), ZP_BYTES);
     sizes::<PS, DDH>(b"ser/size/ps+ddh", 0x5e22_0001);
     sizes::<PS, DY>(b"ser/size/ps+dy", 0x5e22_0002);
     sizes::<BBS, DDH>(b"ser/size/bbs+ddh", 0x5e22_0003);
@@ -1006,14 +1013,10 @@ fn compact_strictness<M: Compact>(value: &M, slots: &[Slot]) {
     for (kind, modulus, largest) in [
         (
             Slot::Zp,
-            Fr::MODULUS.to_bytes_le(),
-            (-Fr::one()).into_bigint().to_bytes_le(),
+            Fr::modulus_be().into_iter().rev().collect::<Vec<u8>>(),
+            (-Fr::ONE).to_le_vec(),
         ),
-        (
-            Slot::Proof,
-            Fr::MODULUS.to_bytes_be(),
-            (-Fr::one()).into_bigint().to_bytes_be(),
-        ),
+        (Slot::Proof, Fr::modulus_be(), (-Fr::ONE).to_be_vec()),
     ] {
         for at in offsets(slots, kind) {
             for bad in [&modulus[..], &[0xff; ZP_BYTES]] {
@@ -1050,10 +1053,8 @@ fn compact_strictness<M: Compact>(value: &M, slots: &[Slot]) {
         for &slot in slots {
             let field = &bytes[at..at + slot.bytes()];
             if slot == Slot::G1 {
-                G1Affine::from_bytes(field)
-                    .unwrap()
-                    .serialize_uncompressed(&mut uncompressed)
-                    .unwrap();
+                let point = G1Projective::read_encoded(field).unwrap();
+                uncompressed.extend_from_slice(&G1Affine::from(point).to_uncompressed());
             } else {
                 uncompressed.extend_from_slice(field);
             }
@@ -1175,7 +1176,7 @@ fn proof_shapes<B: Format, T: TagFormat>(r: &Run<B, T>) {
     // π_id: one response
     for actual in [0, IDENTIFIER_RESPONSES + 1] {
         let mut m = r.att_request.clone();
-        m.proof.responses.resize(actual, Fr::one());
+        m.proof.responses.resize(actual, Fr::ONE);
         assert_eq!(m.to_compact_bytes(), mismatch(IDENTIFIER_RESPONSES, actual));
         assert_eq!(
             m.serialize_compact(&mut Vec::<u8>::new()),
@@ -1199,7 +1200,7 @@ fn proof_shapes<B: Format, T: TagFormat>(r: &Run<B, T>) {
     // π_att
     for actual in [possession - 1, possession + 1] {
         let mut m = r.attestations[0].clone();
-        m.proof.responses.resize(actual, Fr::one());
+        m.proof.responses.resize(actual, Fr::ONE);
         assert_eq!(m.to_compact_bytes(), mismatch(possession, actual));
         assert_eq!(
             Attestation::<Bk<B, T>>::from_bytes(&m.to_bytes().unwrap()).unwrap(),
@@ -1214,7 +1215,7 @@ fn proof_shapes<B: Format, T: TagFormat>(r: &Run<B, T>) {
     // π_iss, and an attestation inside a credential request
     let (ssid, message, _) = &r.requests[2];
     let mut m = message.clone();
-    m.proof.responses.push(Fr::one());
+    m.proof.responses.push(Fr::ONE);
     assert_eq!(
         m.to_compact_bytes(),
         mismatch(ISSUANCE_RESPONSES, ISSUANCE_RESPONSES + 1)
@@ -1233,7 +1234,7 @@ fn proof_shapes<B: Format, T: TagFormat>(r: &Run<B, T>) {
 
     // π_prove
     let mut m = r.membership.clone();
-    m.proof.responses.push(Fr::one());
+    m.proof.responses.push(Fr::ONE);
     assert_eq!(m.to_compact_bytes(), mismatch(possession, possession + 1));
     assert_eq!(
         pcreds.check_membership(&r.d.hvk, MESSAGE, &m),
@@ -1276,9 +1277,9 @@ fn base_types_are_strict() {
     let vk: &PSVerificationKey<E> = r.d.hvk.vk();
     let bytes = canonical(vk, 2 * G2_BYTES + G1_BYTES).to_bytes().unwrap();
     // X̃ ‖ Ỹ ‖ Y
-    assert_eq!(bytes[..96], vk.x2.to_bytes().unwrap()[..]);
-    assert_eq!(bytes[96..192], vk.y2.to_bytes().unwrap()[..]);
-    assert_eq!(bytes[192..], vk.y1.to_bytes().unwrap()[..]);
+    assert_eq!(bytes[..96], vk.x2.encoded()[..]);
+    assert_eq!(bytes[96..192], vk.y2.encoded()[..]);
+    assert_eq!(bytes[192..], vk.y1.encoded()[..]);
     for at in [0, G2_BYTES] {
         for (defect, bad) in &malformed_2 {
             let b = patched(&bytes, at, bad);
@@ -1318,8 +1319,12 @@ fn base_types_are_strict() {
     let pre: &BBSPreCredential<E> = pre;
     let bytes = canonical(pre, G1_BYTES + ZP_BYTES).to_bytes().unwrap();
     refused(
-        BBSPreCredential::<E>::from_bytes(&patched(&bytes, G1_BYTES, &Fr::MODULUS.to_bytes_le()))
-            .map(drop),
+        BBSPreCredential::<E>::from_bytes(&patched(
+            &bytes,
+            G1_BYTES,
+            &Fr::modulus_be().into_iter().rev().collect::<Vec<u8>>(),
+        ))
+        .map(drop),
         "e = r",
     );
     let show: &BBSShow<E> = &r.attestations[0].show;
@@ -1368,7 +1373,7 @@ fn helper_strictness<B: Format, T: TagFormat>(
         restore(&patched(
             &bytes,
             DIGEST_BYTES + B::VK,
-            &Fr::MODULUS.to_bytes_le()
+            &Fr::modulus_be().into_iter().rev().collect::<Vec<u8>>()
         )),
         Err(Error::Serialization(_))
     ));
@@ -1430,9 +1435,10 @@ fn decoding_does_not_decide_validity() {
     let identity = identity_g1();
     assert_eq!(identity[0], 0xc0);
     assert!(identity[1..].iter().all(|b| *b == 0));
-    assert!(G1::from_bytes(&identity).unwrap().is_zero());
+    assert_eq!(G1::read_encoded(&identity), Some(G1::IDENTITY));
+    assert_eq!(G1::read_encoded(&[0; G1_BYTES]), None);
     assert!(matches!(
-        G1::from_bytes(&[0; G1_BYTES]),
+        WireElement::<G1>::from_bytes(&[0; G1_BYTES]),
         Err(Error::Serialization(_))
     ));
     validity::<PS, DDH>(b"ser/validity/ps", 0x5e25_0001);
@@ -1448,8 +1454,8 @@ fn decoding_does_not_decide_validity() {
 fn issuance_record_encodings_are_unique() {
     let mut record = IssuanceRecord::new();
     let (a, b) = (
-        G1::generator().to_bytes().unwrap(),
-        (G1::generator() * Fr::from(2u64)).to_bytes().unwrap(),
+        G1::GENERATOR.encoded(),
+        (G1::GENERATOR * Fr::from(2u64)).encoded(),
     );
     record.record(&a).unwrap();
     record.record(&b).unwrap();
@@ -1502,7 +1508,7 @@ fn fs_proof_encodings() {
         assert_eq!(compact.len(), proof.compact_size());
         assert_eq!(compact, proof.to_narg());
         // big-endian: the challenge's canonical (little-endian) bytes, reversed
-        let mut le = proof.challenge.to_bytes().unwrap();
+        let mut le = proof.challenge.to_le_vec();
         le.reverse();
         assert_eq!(compact[..32], le[..]);
         let derived = canonical(&proof, LEN_PREFIX + (1 + n) * ZP_BYTES)
@@ -1535,7 +1541,7 @@ fn fs_proof_encodings() {
             ));
         }
         for at in (0..=n).map(|i| i * ZP_BYTES) {
-            let bad = patched(&compact, at, &Fr::MODULUS.to_bytes_be());
+            let bad = patched(&compact, at, &Fr::modulus_be());
             assert!(matches!(
                 FSProof::<Fr>::deserialize_compact(&bad[..], n),
                 Err(Error::Serialization(_))
@@ -1645,15 +1651,15 @@ const CONTEXTS_PS_DDH: [&str; 6] = [
 #[test]
 fn proof_contexts_are_pinned() {
     let pcreds = Protocol::<Bk<PS, DDH>>::setup(b"kat").unwrap();
-    let g1 = |k: u64| G1::generator() * Fr::from(k);
-    let g2 = |k: u64| G2::generator() * Fr::from(k);
+    let g1 = |k: u64| G1::GENERATOR * Fr::from(k);
+    let g2 = |k: u64| G2::GENERATOR * Fr::from(k);
     let vk = PSVerificationKey::<E> {
         x2: g2(2),
         y2: g2(3),
         y1: g1(3),
     };
     let attestation = Attestation::<Bk<PS, DDH>> {
-        tag: g1(7),
+        tag: WireElement(g1(7)),
         show: PSPair {
             s1: g1(11),
             s2: g1(13),
@@ -1671,7 +1677,7 @@ fn proof_contexts_are_pinned() {
             .unwrap()),
         hex(&pcreds.prove_context(&vk, b"message").unwrap()),
         hex(&pcreds
-            .recipient_point(&vk, &g1(5))
+            .recipient_point(&vk, &WireElement(g1(5)))
             .unwrap()
             .to_bytes()
             .unwrap()),

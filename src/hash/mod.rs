@@ -35,15 +35,16 @@
 //!   protocol does so (every context of [`crate::pcreds`] starts with the digest of `pp`), and so
 //!   does the stand-alone tag proof ([`crate::kiprf::prove_tag`] absorbs `pp_Tag`). A statement
 //!   whose bases are the same in every deployment would otherwise replay across deployments.
-//! * **Hash to field.** The transcript oracles derive scalars with arkworks'
-//!   `DefaultFieldHasher<Sha256, 128>`:
-//!   `expand_message_xmd` to `L = ⌈(⌈log p⌉ + 128)/8⌉` bytes, read as an integer and reduced mod
-//!   `p`. If the `L` bytes are uniform the result is within statistical distance
-//!   `p / 2^(8L+2) < 2^-128` of uniform (a uniform integer below `N` reduced mod `p` is at
-//!   distance at most `p/4N`; this is the design rationale of RFC 9380 §5). Known caveat:
-//!   arkworks pads the expander with `L` instead of 64 zero bytes when hashing to the scalar
-//!   field, so the output is **not** RFC 9380 `hash_to_field` and does not interoperate with RFC
-//!   hashers. It is used here only as a random oracle into `Z_p`.
+//! * **Hash to field.** The transcript oracles derive scalars as arkworks'
+//!   `DefaultFieldHasher<Sha256, 128>` does, which earlier versions of this crate used:
+//!   `expand_message_xmd` with SHA-256 to `L = ⌈(⌈log p⌉ + 128)/8⌉` bytes, read as a big-endian
+//!   integer and reduced mod `p`. If the `L` bytes are uniform the result is within statistical
+//!   distance `p / 2^(8L+2) < 2^-128` of uniform (a uniform integer below `N` reduced mod `p` is
+//!   at distance at most `p/4N`, the design rationale of RFC 9380 §5). Known caveat: the
+//!   expander is padded with `L` instead of 64 zero bytes (`Z_pad`), as arkworks pads it when
+//!   hashing to the scalar field, so the output is **not** RFC 9380 `hash_to_field` and does not
+//!   interoperate with RFC hashers. It is kept so that the identifier and recipient points of
+//!   earlier versions stay the same, and it is used here only as a random oracle into `Z_p`.
 
 pub mod bls12_381;
 pub mod duplex_sponge;
@@ -52,15 +53,14 @@ pub mod testing;
 
 use core::fmt::Debug;
 
-use ark_ec::PrimeGroup;
-use ark_ff::{
-    BigInteger, PrimeField,
-    field_hashers::{DefaultFieldHasher, HashToField},
-};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use sha2::{Digest, Sha256};
 
-use crate::{error::Error, serialization};
+use crate::{
+    curve::{PrimeGroup, ScalarField},
+    error::Error,
+    serialization,
+};
 
 /// Crate-wide prefix of every domain-separation tag of a transcript oracle.
 pub const DOMAIN_PREFIX: &[u8] = b"PCS-V1";
@@ -121,9 +121,10 @@ impl Transcript {
         self.append_bytes(label, &value.to_le_bytes());
     }
 
-    /// Absorbs the item `(label, value)` with `value` in its **compressed** canonical encoding
-    /// (the same bytes as [`serialization::to_bytes`]), which covers `G_1`, `G_2`, `G_T` and `Z_p`
-    /// elements, and every public protocol object, uniformly.
+    /// Absorbs the item `(label, value)` with `value` in its canonical encoding (the same bytes as
+    /// [`serialization::to_bytes`]), for a public protocol object. Group elements and scalars
+    /// have [`Self::append_element`] and [`Self::append_scalar`], which absorb the same bytes as
+    /// their wire format.
     ///
     /// # Errors
     /// [`Error::Serialization`] if the serializer of `value` fails; nothing is absorbed then.
@@ -137,31 +138,98 @@ impl Transcript {
         Ok(())
     }
 
+    /// Absorbs the item `(label, element)` with the canonical encoding of the group element
+    /// ([`PrimeGroup::write_encoded`]).
+    pub fn append_element<G: PrimeGroup>(&mut self, label: &[u8], element: &G) {
+        self.append_bytes(label, &element.encoded());
+    }
+
+    /// Absorbs the item `(label, scalar)` with the canonical little-endian encoding of the scalar
+    /// ([`scalar_bytes`]).
+    pub fn append_scalar<F: ScalarField>(&mut self, label: &[u8], scalar: &F) {
+        self.append_bytes(label, &scalar_bytes(scalar));
+    }
+
     /// SHA-256 digest of everything absorbed so far. The transcript can be extended afterwards.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         self.hasher.clone().finalize().into()
     }
 
-    /// The oracle output in `F`: `hash_to_field(DST, digest)` with the transcript's
+    /// The oracle output in `F`: the digest hashed to the field under the transcript's
     /// domain-separation tag (see the module docs for the exact hash-to-field variant).
     #[must_use]
-    pub fn challenge_scalar<F: PrimeField>(&self) -> F {
-        let hasher = <DefaultFieldHasher<Sha256, SEC_PARAM> as HashToField<F>>::new(&self.dst);
-        let [scalar] = hasher.hash_to_field::<1>(&self.digest());
-        scalar
+    pub fn challenge_scalar<F: ScalarField>(&self) -> F {
+        // L = ⌈(⌈log p⌉ + 128)/8⌉, and the Z_pad of arkworks' scalar-field hasher: L zero bytes
+        let len = (F::NUM_BITS as usize + SEC_PARAM).div_ceil(8);
+        let uniform = expand_message_xmd(&self.digest(), &self.dst, len, len);
+        F::reduce_be(&uniform)
     }
+}
+
+/// `expand_message_xmd` of RFC 9380 §5.3.1 with SHA-256, to `len` bytes, with a `Z_pad` of
+/// `z_pad` zero bytes (the RFC's is the block size of SHA-256, 64, and
+/// [`Transcript::challenge_scalar`] uses `len`, module docs). A domain-separation tag of more than 255 bytes is first hashed with
+/// the prefix `H2C-OVERSIZE-DST-` (§5.3.3).
+///
+/// # Panics
+/// For `len ≥ 2^16` or more than 255 output blocks (`len > 8160`). The callers ask for 48 bytes.
+fn expand_message_xmd(msg: &[u8], dst: &[u8], len: usize, z_pad: usize) -> Vec<u8> {
+    const B_IN_BYTES: usize = 32;
+    let ell = len.div_ceil(B_IN_BYTES);
+    assert!(
+        ell <= 255 && len < (1 << 16),
+        "expand_message_xmd: output too long"
+    );
+    let long_dst;
+    let dst = if dst.len() > 255 {
+        long_dst = Sha256::new()
+            .chain_update(b"H2C-OVERSIZE-DST-")
+            .chain_update(dst)
+            .finalize();
+        &long_dst[..]
+    } else {
+        dst
+    };
+    // `dst.len() ≤ 255` here, so the cast is lossless, as is the one of `len < 2^16`
+    let dst_prime = [dst, &[dst.len() as u8]].concat();
+    let b0 = Sha256::new()
+        .chain_update(vec![0u8; z_pad])
+        .chain_update(msg)
+        .chain_update((len as u16).to_be_bytes())
+        .chain_update([0u8])
+        .chain_update(&dst_prime)
+        .finalize();
+    let mut bi = Sha256::new()
+        .chain_update(b0)
+        .chain_update([1u8])
+        .chain_update(&dst_prime)
+        .finalize();
+    let mut out = Vec::with_capacity(ell * B_IN_BYTES);
+    out.extend_from_slice(&bi);
+    for i in 2..=ell {
+        let xored: Vec<u8> = b0.iter().zip(bi.iter()).map(|(a, b)| a ^ b).collect();
+        // `i ≤ ell ≤ 255`
+        bi = Sha256::new()
+            .chain_update(&xored)
+            .chain_update([i as u8])
+            .chain_update(&dst_prime)
+            .finalize();
+        out.extend_from_slice(&bi);
+    }
+    out.truncate(len);
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
 // H_2: hash to group
 // ---------------------------------------------------------------------------------------------
 
-/// The canonical fixed-length little-endian encoding of a scalar (identical to its compressed
-/// canonical serialization, but infallible).
+/// The canonical fixed-length little-endian encoding of a scalar (its wire format,
+/// [`ScalarField::write_le`]).
 #[must_use]
-pub fn scalar_bytes<F: PrimeField>(scalar: &F) -> Vec<u8> {
-    scalar.into_bigint().to_bytes_le()
+pub fn scalar_bytes<F: ScalarField>(scalar: &F) -> Vec<u8> {
+    scalar.to_le_vec()
 }
 
 /// The injectively framed input `(deployment, counter, msg)` of a hash-to-group oracle.
@@ -183,15 +251,16 @@ pub fn oracle_input(domain: &[u8], counter: u64, msg: &[u8]) -> Vec<u8> {
 /// An instance is bound to a deployment label and is part of the public parameters, hence the
 /// serialization bounds. The oracle with suffix `dst_suffix` has the domain-separation tag
 /// `PCS-V1 ‖ dst_suffix`; oracles with different suffixes, or different deployment labels, are
-/// independent. Generic code takes `H: HashToGroup<E::G1>` as a type parameter because
-/// arkworks ships hash-to-curve suites only for BLS12-381 and BLS12-377.
+/// independent. Generic code takes `H: HashToGroup<E::G1>` as a type parameter because a hash to
+/// a curve is specific to the curve ([`bls12_381`]).
 pub trait HashToGroup<G: PrimeGroup>:
     Clone + Debug + PartialEq + Eq + CanonicalSerialize + CanonicalDeserialize + Send + Sync
 {
     /// The oracle family of the deployment `domain`.
     ///
     /// # Errors
-    /// [`Error::HashToCurve`] if the underlying hash-to-curve suite cannot be instantiated.
+    /// [`Error::HashToCurve`] if the underlying hash-to-curve suite cannot be instantiated (the
+    /// suites of [`bls12_381`] always can).
     fn new(domain: &[u8]) -> Result<Self, Error>;
 
     /// The deployment label this instance is bound to.
@@ -202,7 +271,7 @@ pub trait HashToGroup<G: PrimeGroup>:
     fn hash(&self, dst_suffix: &[u8], msg: &[u8]) -> G;
 
     /// `htag(s)` for a scalar `s`, hashed in its canonical encoding ([`scalar_bytes`]).
-    fn hash_scalar(&self, dst_suffix: &[u8], scalar: &G::ScalarField) -> G {
+    fn hash_scalar(&self, dst_suffix: &[u8], scalar: &G::Scalar) -> G {
         self.hash(dst_suffix, &scalar_bytes(scalar))
     }
 
@@ -218,12 +287,8 @@ pub trait HashToGroup<G: PrimeGroup>:
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fr, G1Projective};
-    use ark_ec::PrimeGroup;
-    use ark_ff::Zero;
-
     use super::*;
-    use crate::serialization::WireFormat;
+    use crate::curve::{G1Projective, Scalar as Fr};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -279,8 +344,7 @@ mod tests {
             let mut t = Transcript::new(KAT_SUFFIX);
             t.append_bytes(b"a", b"1");
             t.append_u64(b"n", 7);
-            t.append_serializable(b"p", &G1Projective::generator())
-                .unwrap();
+            t.append_element(b"p", &G1Projective::GENERATOR);
             t
         };
         assert_eq!(build().digest(), build().digest());
@@ -297,15 +361,23 @@ mod tests {
     }
 
     #[test]
-    fn append_serializable_uses_the_compressed_encoding() {
-        let p = G1Projective::generator();
+    fn append_element_uses_the_compressed_encoding() {
+        let p = G1Projective::GENERATOR;
         let mut t1 = Transcript::new(b"/TEST");
-        t1.append_serializable(b"p", &p).unwrap();
+        t1.append_element(b"p", &p);
         let mut t2 = Transcript::new(b"/TEST");
-        let bytes = p.to_bytes().unwrap();
+        let bytes = p.encoded();
         assert_eq!(bytes.len(), 48);
         t2.append_bytes(b"p", &bytes);
         assert_eq!(t1.digest(), t2.digest());
+        // and a scalar its 32 little-endian bytes
+        let mut t3 = Transcript::new(b"/TEST");
+        t3.append_scalar(b"s", &Fr::from(9u64));
+        let mut t4 = Transcript::new(b"/TEST");
+        let mut nine = [0u8; 32];
+        nine[0] = 9;
+        t4.append_bytes(b"s", &nine);
+        assert_eq!(t3.digest(), t4.digest());
     }
 
     #[test]
@@ -326,15 +398,45 @@ mod tests {
     }
 
     #[test]
-    fn scalar_bytes_equal_the_canonical_serialization() {
+    fn scalar_bytes_are_the_little_endian_encoding() {
         for s in [
-            Fr::zero(),
+            Fr::ZERO,
             Fr::from(1u64),
             -Fr::from(1u64),
             Fr::from(u64::MAX),
         ] {
-            assert_eq!(scalar_bytes(&s), s.to_bytes().unwrap());
+            assert_eq!(scalar_bytes(&s), s.to_le_bytes().to_vec());
+            assert_eq!(scalar_bytes(&s).len(), 32);
         }
+        assert_eq!(scalar_bytes(&Fr::from(u64::MAX))[..8], [0xff; 8]);
+    }
+
+    /// The expander with the RFC's 64-byte `Z_pad` is RFC 9380 `expand_message_xmd`: the first
+    /// SHA-256 vectors of RFC 9380 Appendix K.1 (DST `QUUX-V01-CS02-with-expander-SHA256-128`).
+    #[test]
+    fn the_expander_matches_rfc_9380() {
+        let dst = b"QUUX-V01-CS02-with-expander-SHA256-128";
+        assert_eq!(
+            hex(&expand_message_xmd(b"", dst, 0x20, 64)),
+            "68a985b87eb6b46952128911f2a4412bbc302a9d759667f87f7a21d803f07235"
+        );
+        assert_eq!(
+            hex(&expand_message_xmd(b"abc", dst, 0x20, 64)),
+            "d8ccab23b5985ccea865c6c97b6e5b8350e794e603b4b97902f53a8a0d605615"
+        );
+    }
+
+    /// `challenge_scalar` is arkworks' hash to the scalar field: an independent computation of
+    /// the documented variant (the `Z_pad` of 48 bytes, big-endian reduction).
+    #[test]
+    fn challenge_scalar_is_the_documented_variant() {
+        let t = Transcript::new(b"/TEST");
+        let uniform = expand_message_xmd(&t.digest(), b"PCS-V1/TEST", 48, 48);
+        let mut wide = [0u8; 64];
+        for (i, b) in uniform.iter().rev().enumerate() {
+            wide[i] = *b;
+        }
+        assert_eq!(t.challenge_scalar::<Fr>(), Fr::from_bytes_wide(&wide));
     }
 
     #[test]
@@ -359,7 +461,7 @@ mod tests {
             "cbdf0ce8df056c28618f0c1171a1f238817cb5c0506813b71194b5c8057a052a"
         );
         assert_eq!(
-            hex(&t.challenge_scalar::<Fr>().to_bytes().unwrap()),
+            hex(&scalar_bytes(&t.challenge_scalar::<Fr>())),
             "667dd8b9896694540758017abb3e76ec1fa260468ce051d64d9182013dbf5a1c"
         );
     }

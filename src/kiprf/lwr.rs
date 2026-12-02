@@ -56,12 +56,15 @@
 
 use core::fmt;
 
+use crate::wipe::Secret;
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
     Write,
 };
 use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroize;
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
 
 use super::KIPRF;
 use crate::{
@@ -101,7 +104,10 @@ impl TagMatrix {
                 actual: entries.len(),
             });
         }
-        if entries.iter().any(|&x| x >= Q_T) {
+        // over every entry, the verdict alone revealed (H_mat's entries are below q_t)
+        if side_channel_toolkit::ctgrind::declassify(
+            entries.iter().fold(false, |a, &x| a | (x >= Q_T)),
+        ) {
             return Err(Error::InvalidTag);
         }
         Ok(Self(entries))
@@ -173,6 +179,14 @@ impl fmt::Debug for TagMatrix {
 pub struct LWRTag([u16; M]);
 
 impl LWRTag {
+    /// Equality in constant time (`subtle`, no early exit on the first difference): for the
+    /// comparison of a tag computed from a key with a given one. `==` stops at the first
+    /// difference.
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(subtle::ConstantTimeEq::ct_eq(&self.0[..], &other.0[..]))
+    }
+
     /// Bytes of the encoding.
     pub const BYTES: usize = 2 * M;
 
@@ -290,10 +304,13 @@ impl Zeroize for RoundingError {
 
 impl Drop for RoundingError {
     fn drop(&mut self) {
-        self.zeroize();
+        if crate::wipe::ENABLED {
+            self.zeroize();
+        }
     }
 }
 
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for RoundingError {}
 
 impl fmt::Debug for RoundingError {
@@ -366,21 +383,24 @@ impl LWR {
     /// Bit for bit the evaluation of the validation harness the parameter sets were derived and
     /// checked with (`pcs.rs:129-142`), which a unit test runs as the reference.
     ///
-    /// The widened copy of the key is wiped before returning. Like every value returned by
-    /// value in Rust, the error is moved out of this function's frame by a copy, and that stale
-    /// copy is not wiped (the crate's limitation "temporaries may stay on the stack").
+    /// The widened copy of the key is wiped before returning. The error is computed in a box and
+    /// returned in it: a move of the result copies a pointer, not the entries, so that no stale
+    /// copy of them stays in a frame on the stack.
     #[must_use]
     pub fn eval_with_error(
         &self,
         key: &Ternary,
         input: &TagMatrix,
-    ) -> Option<(LWRTag, RoundingError)> {
-        let mut k = Zeroizing::new([0i32; D]);
-        if !widen(key, &mut k) {
+    ) -> Option<(LWRTag, Box<RoundingError>)> {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let mut k = Secret::new([0i32; D]);
+        // the key's validity: only the verdict is revealed
+        if !side_channel_toolkit::ctgrind::declassify(widen(key, &mut k)) {
             return None;
         }
         let mut tag = [0u16; M];
-        let mut error = RoundingError([0; M]);
+        let mut error = Box::new(RoundingError([0; M]));
         for ((t, e), row) in tag
             .iter_mut()
             .zip(error.0.iter_mut())
@@ -388,6 +408,8 @@ impl LWR {
         {
             (*t, *e) = round(inner(row, &k));
         }
+        // The tag is public by design (the protocol sends it), the rounding error stays secret.
+        side_channel_toolkit::ctgrind::public(&mut tag[..]);
         Some((LWRTag(tag), error))
     }
 
@@ -416,7 +438,7 @@ impl LWR {
         tag: &LWRTag,
         error: &RoundingError,
     ) -> bool {
-        let mut k = Zeroizing::new([0i32; D]);
+        let mut k = Secret::new([0i32; D]);
         if !widen(key, &mut k) || !self.valid_tag(tag) {
             return false;
         }
@@ -507,7 +529,7 @@ mod tests {
 
     /// Checks `(T, e)` against the harness and against the relation `AK + e = γT (mod q_t)`,
     /// `|e| ≤ 7`, `T < p` with an independent inner product.
-    fn check_against_references(key: &Ternary, a: &TagMatrix) -> (LWRTag, RoundingError) {
+    fn check_against_references(key: &Ternary, a: &TagMatrix) -> (LWRTag, Box<RoundingError>) {
         let (tag, e) = LWR.eval_with_error(key, a).unwrap();
         let (want_t, want_e) = harness_tag_eval(key.coeffs(), a);
         for j in 0..M {

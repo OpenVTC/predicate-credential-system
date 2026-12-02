@@ -305,10 +305,12 @@ the extension; it is not implemented).
 
 ## Received objects are re-validated
 
-The messages have public fields, and arkworks offers unvalidated and uncompressed decoding, so a
-value of type `E::G1` is a group element only if its producer made sure. Every check of the
-backend therefore re-validates what it is given (curve and prime-order subgroup of every group
-element, `ark_serialize::Valid::check`) before anything is computed from it, and the protocol
+The messages have public fields, and `ark-serialize` offers unvalidated decoding (which skips
+the subgroup check, `curve`) and `bls12_381_plus` unchecked constructors, so a value of type
+`E::G1` is a group element of the prime-order subgroup only if its producer made sure. Every check
+of the backend therefore re-validates what it is given (curve and prime-order subgroup of every
+group element, `curve::PrimeGroup::is_valid` through `ark_serialize::Valid::check`) before
+anything is computed from it, and the protocol
 checks `t ∈ T` for every identifier and tag it receives. This is load-bearing: pairing equations
 do not see a component of small order in a `G_1` argument, and the cofactor of BLS12-381 `G_1` is
 divisible by 3, so without the check a tag shifted by a point of order 3 would be a "distinct" tag
@@ -337,26 +339,30 @@ and one source could count as several. The verifiers also impose what the algebr
 
 ## Limitations
 
-* **Plain Fiat–Shamir in the random-oracle model.** The theorem assumes an online
-  simulation-extractable NIZK; Fiat–Shamir with its rewinding extractor does not give it. Of the
-  two routes the paper names (§3.3, "Instantiating the definition"), the crate implements the
-  proofs of the second, plain Fiat–Shamir of Schnorr protocols, whose online extractor the paper
-  takes from the algebraic group model with random oracles; it does not implement Fischlin's
-  transform. That the algebraic-group-model argument covers the relations of this crate, which
-  include equations in `G_T`, is not shown here. The interactive protocol, its simulator and its
-  extractor are exposed so that tests can exercise them; tests show algebraic facts on sampled
-  instances, not the theorem.
+* **Plain Fiat–Shamir, extracted straight-line in the AGM.** The theorem assumes a straight-line
+  weak simulation-extractable NIZK, which Fiat–Shamir with its rewinding extractor does not give
+  in the random-oracle model alone. The paper proves the extraction it needs for the PS and BBS
+  relations, the `G_T` clause of `Σ-PS` included, in the algebraic group model with random
+  oracles, under the conditions of its Appendix A ("Straight-line extraction in the AGM"). The
+  crate's pairing proofs are such plain Fiat–Shamir proofs, and it does not implement Fischlin's
+  transform. The interactive protocol, its simulator and its extractor are exposed so that tests
+  can exercise them. Tests show algebraic facts on sampled instances, not the theorem.
 * **Secrets in memory.** Secrets owned by this crate are wiped on drop, but field elements are
-  `Copy` and temporaries may remain on the stack.
+  `Copy` and temporaries may remain on the stack. With the feature `constant-time` (on by
+  default), the multi-scalar multiplication of `bls12_381_plus` (`PrimeGroup::multi_scalar_mul`)
+  wipes the signed digits it derives from the scalars of a sum (masks, keys) before it returns
+  (0.10.1, with `elliptic-curve-tools` 0.4.0). Without the feature, it is the variable-time
+  multiplication, which copies the scalars, their signed digits and, for a single term, their
+  wNAF form into heap buffers that it does not wipe.
 * **One helper key.** The verifiers take one `hvk`; rotation, threshold issuance, revocation and
   expiry are not implemented.
-* **`parallel`** speeds up arkworks internals and verifies the attestations of a request in
-  parallel (`evaluate_request`, in rounds and in batches no wider than the rayon pool; the same
-  `N''` as without the feature).
+* **`parallel`** verifies the attestations of a request in parallel (`evaluate_request`, in
+  rounds and in batches no wider than the rayon pool, with the same `N''` as without the feature).
 * **The issuance record** is as durable as the store the deployment gives it.
-* arkworks' `DefaultFieldHasher` differs from RFC 9380 `hash_to_field` when hashing to the scalar
-  field (zero-padding length). It is used as a random oracle only and does not interoperate with
-  RFC 9380 hashers.
+* The transcript oracles hash to the scalar field as arkworks' `DefaultFieldHasher` does, which
+  earlier versions of this crate used and which differs from RFC 9380 `hash_to_field` (the
+  zero-padding length). It is kept so that identifier and recipient points stay the same, is used
+  as a random oracle only, and does not interoperate with RFC 9380 hashers.
 
 ## The lattice instantiation (feature `lattice`)
 
@@ -505,7 +511,7 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   attestations that made them count. With the feature, a round runs on the rayon pool of the
   calling thread in batches no wider than the pool; `N''` is the same as without it, for every
   input, and only the time changes. The batches bound the memory (an `R_att` verification holds
-  up to about 0.7 GB): with one parallel iterator over a whole round, rayon lets a thread that waits
+  up to about 0.25 GB with Jali 0.3.4): with one parallel iterator over a whole round, rayon lets a thread that waits
   inside one verification (Jali parallelizes inside each one, on the same pool) start another.
   The equality of the two builds rests on the backend's `check_*` functions never panicking, as
   the trait requires.
@@ -514,32 +520,11 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   recipient point and its rows are derived once per proof or verification. Compiled statements
   cannot be cached: every proof has its own constants, and Jali has no shape-level compilation.
 
-### What the lattice instantiation does not meet
+### Limitations of the lattice instantiation
 
-* **No security theorem covers this code yet.** Corollary "cor:pcs-instantiations" (iii) is
-  stated for parameters as in lem:base-vsis and lem:tag-lwr-short, with an online
-  simulation-extractable NIZK. The parameters now meet lem:base-vsis as the paper revises it
-  (the request pseudorandom under MLWE, the extraction of `s ≠ 0`, above), and three things
-  remain:
-  * **The NIZK.** In the plain build Jali's proofs are Fiat–Shamir with extraction by rewinding,
-    and Jali's knowledge soundness under Fiat–Shamir is not written out. This is the gap of the
-    pairing backend ([Limitations](#limitations)), without its algebraic-group-model route. In
-    the default build the proofs are Jali's straight-line extractable proofs.
-    Jali's target for them has the form of Def. `def:nizk` with the context in the statement: in
-    the classical random-oracle model, an extractor that neither rewinds nor queries the oracle
-    itself recovers, after simulated proofs of true or false statements, a witness for every
-    accepted proof whose statement and context received no simulated proof. Jali proves the
-    decryption step, cites Katsumata and LNP22 for the extraction from three transcripts, and
-    gives the steps for the earlier rounds and for simulated proofs as outlines, so the
-    hypothesis is targeted but not established. Neither build claims anything in the quantum
-    random-oracle model. In both, the exactness of the extracted norms
-    (`Compiled::extraction_bound`) is a property of Jali's design, not a proven theorem.
-  * **The assumptions at these parameters.** One-more unforgeability rests on `IntGenISIS_f` (or
-    the one-more vSIS assumption) with `k = 1 + ℓ_r = 4` columns of `B` and message bound 1, and
-    neither the paper nor this code estimates the assumption at these values.
-  * **The paper's text.** The paper's revision that states the MLWE hiding of lem:base-vsis (b),
-    `V_pp` as the whole key space and the argument for the lower bound on `‖s‖²` is pending
-    review (marked in its sources).
+* **The one-more assumption at these parameters.** One-more unforgeability rests on
+  `IntGenISIS_f` (or the one-more vSIS assumption) with `k = 1 + ℓ_r = 4` columns of `B` and
+  message bound 1, and neither the paper nor this code estimates the assumption at these values.
 * **The tag's hardness** is decisional LWR with a short (ternary) key and any number of samples,
   which the paper assumes directly. Read as LWE with a uniform error on `[−7, 7]`,
   lattice-estimator prices it at `2^151.7` in rough mode and `2^175.5` with its default attacks,
@@ -550,9 +535,13 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   nothing more under its key. Restoring an old key encoding rolls the issuance count back, and
   two live copies of one stored key count separately (one live instance per stored key;
   [Operating a helper](./operating-a-helper.md)).
-* **Variable time** in Jali, `SampPre` (floating point, rejection), `TrapGen` and the rejection
-  sampling of ternary polynomials.
-* **Memory**: up to about 0.7 GB per proof or verification of `R_att` or `R_Possess`, and with the
+* **Constant time** with the feature `constant-time` (on by default in this crate): with it
+  Jali 0.4.1 and `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, the
+  helper's key generation included, and Valgrind's Memcheck finds no branch and no address that
+  depends on a secret in the protocol (`tests/ct_valgrind.rs`). Without it they run in variable
+  time ([Constant-time behaviour](./constant-time.md#the-lattice-instantiation)).
+* **Memory**: up to about 0.25 GB per proof or verification of `R_att` or `R_Possess` (Jali 0.3.4,
+  about 0.7 GB with Jali 0.1), and with the
   feature `parallel` up to `n` attestation verifications at once per `evaluate_request` on a pool
   of `n` threads; bound it with `RAYON_NUM_THREADS` or a rayon pool of your own ([Operating a
   helper](./operating-a-helper.md)).
@@ -561,6 +550,111 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   the exact preimages may differ across platforms (their validity is checked exactly before
   release); the tests assert proof lengths against their bounds, not exactly.
 * **CI**: every dependency comes from crates.io, Jali and `ntru-trapdoor` included (pinned to one
-  release each), so a checkout of this repository alone builds, as in `.github/workflows/pcs.yml`,
+  release each), so a checkout of this repository alone builds, as in `.github/workflows/ci.yml`,
   whose job `lattice` runs the flow at `k = 1` with real proofs in release. The other heavy suites are run by hand
   ([Testing and benchmarks](./testing-and-benchmarks.md)).
+
+## The UOV instantiation (feature `uov`)
+
+`pcreds::uov::UovBackend<V>` is the second post-quantum instantiation of `Π_PCreds` (paper,
+`sec:inst-base-uov` with `sec:inst-tag-hash`), which the paper specifies and analyzes but had not
+implemented: the credential base `Σ-UOV` (`pcreds::uov::base`), in which the helper signs a hash
+commitment `C = H_com(usk ‖ ρ)` with a UOV signature (uov-Ip of the round-3 specification, crate
+`uov`), the tag `Tag_Hash` (`kiprf::hash`, `H_tag(usk ‖ x)` with SHAKE256), and
+VOLE-in-the-head proofs of the four relations (crate `voleith`, the FAEST v2 building blocks with
+constraints of any degree). `UovProtocol<V> = Protocol<UovBackend<V>>`. Everything the sections
+above say of `Protocol` holds for it as written.
+
+| `Backend` | `UovBackend<V>` |
+|---|---|
+| `Params` | `UovParams<V>`: the deployment label (uov-Ip and the hash labels are constants, and the variant `V` fixes the proof system's parameters) |
+| `UserKey`, `Tag`, `Point` | `HashTagKey` (16 bytes), `HashTag` (48 bytes), `UovPoint` (32 bytes) |
+| `VerificationKey`, `SigningKey` | `UovVerificationKey` (the compressed UOV key, 46,591 bytes, expanded and digested when made or decoded), `UovSigningKey` (the expanded UOV secret key, stored as its 32-byte seed) |
+| `Request`, `IssuanceTape` | `UovRequest` (`C`, 32 bytes), `UovTape` (`ρ`, 16 bytes) |
+| `PreCredential`, `Credential` | `UovPreCredential` (`(s, salt)`, 135 bytes), `UovCredential` (`(s, salt, ρ)`, 151 bytes) |
+| `Show`, `Proof` | `()` (`ReRand` returns the empty encoding), `UovProof` (fixed length per kind and variant) |
+
+* **Four variants.** `Small` uses the VOLE parameters of FAEST-128s (`τ = 11`, 22,528 leaves),
+  `Fast` those of FAEST-128f (`τ = 16`, 3,072 leaves). Both prove SHAKE256 with constraints of
+  degree 16 (`voleith::gadgets::keccak::Layout::DEGREE_16`: four committed states per
+  permutation). `SmallDegree2` and `FastDegree2` commit every state (23 per permutation) and stay
+  at degree 2, the configuration of the paper's `lem:base-uov` (e), with proofs 3.8 to 4.7 times
+  longer. The variant enters the name of the instantiation and the encoding of `UovParams`, so
+  two variants never share a `pp`.
+* **Hash functions and their inputs.** Every hash is SHAKE256 on one block: `H_com` on
+  `"PCS/HCOM" ‖ usk ‖ ρ` (40 bytes), `H_tag` on `"PCS/HTAG" ‖ usk ‖ x` (56 bytes), the UOV target
+  on `C ‖ salt` (48 bytes, fixed by the specification), and inside the helper the vinegar vectors
+  on `C ‖ salt ‖ sk_seed ‖ ctr` (81 bytes) and the key on `sk_seed` (32 bytes). The lengths are
+  pairwise distinct, so no input of one role equals an input of another, whatever `C` a malicious
+  user chooses (`pcreds::uov::base`, "Hash functions").
+* **Points are transcript digests.** The paper instantiates `H_id` and `H_req` "by 2λ output bits
+  of an extendable-output function under distinct labels" (`sec:inst-tag-hash`). The points are
+  the protocol's existing SHA-256 transcripts under their own domain tags, 256 = 2λ bits, which
+  play the same role when both functions are modeled as random oracles. `Tag_Hash` is defined at
+  every point, every 48-byte string is a tag (`check_tag` accepts all), and points compare by
+  value.
+* **`V_pp`.** The paper's `V_pp` is the set of all tuples of `m` upper-triangular matrices. Every
+  46,591-byte string decodes to a compressed key, whose expansion is such a tuple, so
+  `check_key` accepts every decodable key. Most of these keys have no oil space, and nothing
+  needs one: a verifier only evaluates the map.
+* **The relations.** `R_Tag`, `R_iss`, `R_att` and `R_Possess` are `voleith` statements over one
+  witness each (`pcreds::uov::relations`): `usk` committed once and read by every clause, then
+  `ρ`, `salt`, `s`, `C′ = H_com(usk ‖ ρ)` and the committed states of the hash evaluations
+  (four states of 1600 bits per evaluation at degree 16). `C′` and the target stay inside the
+  proofs of `R_att` and `R_Possess`, `C′` is committed because it feeds the second hash, and the
+  45 UOV equations are one constraint combined with coefficients from the challenge `chall2`.
+  The statement's encoding, which `voleith` hashes into `µ` with the protocol's context, names
+  the relation, the layout, the digest of `hvk` and the public values.
+* **Fixed-length proofs.** Every proof of a kind has one length under a variant
+  (`UovBackend::proof_bytes`): `π_id` 14,010, `π_iss` 22,986, `π_prove` 24,823 and `π_att`
+  33,623 bytes for `Small`, and 19,748, 32,804, 35,476 and 48,276 for `Fast` (at degree 2:
+  53,346, 104,122, 105,959 and 156,559 bytes for `SmallDegree2`, and 76,964, 150,820, 153,492 and
+  227,092 for `FastDegree2`). The compact encoding is the bytes alone, and the canonical one
+  carries a 4-byte length, bounded by 1 MiB.
+* **Honest provers check their witness first** (a credential that does not verify, a tag or a
+  request that the key does not give), and `voleith` evaluates every constraint on the witness
+  before it commits to anything.
+* **Fresh randomness**: `KeyGen` draws the 32-byte seed, `BlindIssue` its salt, `PrepareIssue`
+  `ρ`, every proof 32 bytes for `voleith`.
+* **The `aes` crate.** `Cargo.lock` moves `aes` from 0.9.3 to 0.9.4, a patch release of the same
+  cipher, under which the VOLE reconstruction of a `Small` verification ran faster here (22.1 ms
+  with 0.9.3 and 13.7 ms with 0.9.4, in single runs timed with `VOLEITH_TRACE`). Another
+  dependency enables `aes/zeroize`, which wipes every key schedule on drop. `voleith` keys tens
+  of thousands of PRGs per proof and holds them in `ManuallyDrop` instead (its README), which took
+  that phase to 7.4 ms. The lattice and pairing code see the same cipher outputs.
+* **The `zeroize` crate.** `Cargo.lock` moves `zeroize` from 1.9.0 to 1.9.2, patch releases that
+  fix a potential read of uninitialized memory in a fallback path (1.9.1) and wipe slices faster
+  (1.9.2). UOV key generation, which wipes the expanded secret key (278,087 bytes) when it is
+  dropped, took 733 µs with 1.9.0 and 577 µs with 1.9.2 (`uov`'s benchmark `uov-Ip/keygen`,
+  back to back). Every secret of the crate is wiped as before.
+* **The crates quadric-uov and voleith** come from crates.io, pinned to one release each, and
+  live in their own repositories (votura-io/quadric and votura-io/voleith), with their own tests (the 900 known answers of the UOV reference code, the vectors of faest-rs),
+  benchmarks and `NOTICE` (the code they port: the UOV reference implementation, faest-rs). This
+  crate forbids `unsafe` code, and they do not: they use it for vector instructions, NEON on
+  AArch64 (`TBL` for GF(2⁸), `PMULL` for GF(2¹²⁸)) and SSSE3 and PCLMULQDQ on x86-64 (`PSHUFB`,
+  `PCLMULQDQ`, detected at run time), every block with a `SAFETY` comment, and fall back to
+  portable code elsewhere, which their tests compare with the vector paths. Their features
+  `constant-time` and `zeroize`, which this crate's features of the same names turn on (both by
+  default here), hold the constant-time measures that cost time and the wiping that happens by itself.
+
+### Limitations of the UOV instantiation
+
+* **The modeling step.** Key uniqueness and pseudorandomness of `Tag_Hash`, and the hiding and
+  collision resistance of `H_com`, are argued with SHAKE256 as a random oracle, while the proofs
+  are about its circuit.
+* **UOV.** One-more unforgeability reduces to the EUF-CMA security of UOV and the collision
+  resistance of `H_com` (`lem:base-uov` (d)). The specification proves EUF-CMA only for salt-UOV
+  in the random-oracle model and gives no reduction for the recommended variant that the box
+  follows (the paper, "The unforgeability of UOV").
+* **Side channels.** `benches/dudect.rs` finds no dependence on the backend's secrets on an
+  Apple M4, nor on an AMD EPYC at the scale of its screening (at four times that scale, the
+  holder's check is an open question, `docs/constant-time.md`), and the compiled code of both
+  targets has no secret-dependent branch
+  or address, which Valgrind's Memcheck confirms on x86-64 with the secrets undefined
+  (`tests/ct_valgrind.rs`, in CI), and no division of a secret. The computations on secrets run
+  with Arm's DIT set where the processor has it (side-channel-toolkit's `dit`), and the secrets are
+  wiped on drop with the stack below them (its `wipe`), with the features `constant-time` and
+  `zeroize`, both on by default in this crate. Signing reveals how many vinegar vectors it
+  tried. Where secrets drive the arithmetic, and how, is listed in
+  `docs/constant-time.md`.
+* **Nothing here is audited.**

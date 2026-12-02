@@ -26,23 +26,32 @@
 //!   randomizer `ρ` of a `Σ-BBS` credential. Witnesses are pushed into the wiping
 //!   [`Witness`].
 //! * **Received values.** The public checks re-validate every group element they receive
-//!   (curve and prime-order subgroup, `ark_serialize::Valid::check`): pairing equations do not
-//!   see a component of small order in a `G_1` argument, so "decoded with validation" is not
-//!   assumed anywhere.
+//!   (curve and prime-order subgroup, [`PrimeGroup::is_valid`] through `ark_serialize::Valid`):
+//!   pairing equations do not see a component of small order in a `G_1` argument, so "decoded
+//!   with validation" is not assumed anywhere.
+//! * **Constant time.** The arithmetic is constant time ([`crate::curve`]), so the helper's key in
+//!   `BlindIssue` and the user's secrets in `PrepareIssue`, `Unblind`, `Verify` and `ReRand` do
+//!   not drive the running time. The few branches on secret-derived values reveal events of
+//!   probability about `1/p` only (an inversion of zero, a zero draw).
 
 use core::fmt::Debug;
 
-use ark_ec::{PrimeGroup, pairing::Pairing};
-use ark_ff::{Field, One, UniformRand, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Valid};
-use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use ff::Field as _;
+use group::Group as _;
+use rand_core::{CryptoRng, RngCore};
+use zeroize::Zeroize;
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
 
 use crate::{
+    curve::{Pairing, PrimeGroup, ScalarField},
     error::Error,
     hash::HashToGroup,
     sample::nonzero_scalar,
+    serialization::canonical_fields,
     sigma::{GtEquation, LinearEquation, PairingRelation, ScalarVar, Witness, pairing_product},
+    wipe::WipedOnDrop,
 };
 
 /// Whether every group element of `value` lies on its curve and in the prime-order subgroup.
@@ -50,12 +59,16 @@ pub(crate) fn is_valid<V: Valid + ?Sized>(value: &V) -> bool {
     value.check().is_ok()
 }
 
+/// Whether `g` is the identity.
+fn is_identity<G: PrimeGroup>(g: &G) -> bool {
+    bool::from(g.is_identity())
+}
+
 /// Whether the pairing product `∏ e(P_i, Q_i)` is the identity of `G_T`: one multi-pairing for
-/// a pairing equation moved to one side. Never panics; an undefined product counts as "not the
-/// identity".
+/// a pairing equation moved to one side. Never panics.
 #[must_use]
 pub fn pairing_product_is_identity<E: Pairing>(pairs: &[(E::G1, E::G2)]) -> bool {
-    pairing_product::<E>(pairs).is_ok_and(|product| product.is_zero())
+    pairing_product::<E>(pairs).is_ok_and(|product| is_identity(&product))
 }
 
 /// A sigma-friendly credential base in the sense of Def. "Credential base" (§4.2), over the
@@ -71,7 +84,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
         + Send
         + Sync;
     /// The issuing key `sk`. Secret: wiped on drop, redacted in `Debug`.
-    type SigningKey: Zeroize + ZeroizeOnDrop + Debug + CanonicalSerialize + CanonicalDeserialize;
+    type SigningKey: Zeroize + WipedOnDrop + Debug + CanonicalSerialize + CanonicalDeserialize;
     /// The verification key `vk`.
     type VerificationKey: Clone
         + Debug
@@ -103,7 +116,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
         + Send
         + Sync;
     /// The witness part of the show randomness `ω`. Secret.
-    type ShowWitness: Zeroize + ZeroizeOnDrop;
+    type ShowWitness: Zeroize + WipedOnDrop;
     /// The name of the base; it enters the digest of `pp`.
     const NAME: &'static str;
     /// Whether [`Self::unblind`] already checks `Verify` (as `Σ-BBS` does in the paper), so that
@@ -150,8 +163,8 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
     fn prepare_issue(
         pp: &Self::Params,
         vk: &Self::VerificationKey,
-        usk: &E::ScalarField,
-        tau: &E::ScalarField,
+        usk: &E::Scalar,
+        tau: &E::Scalar,
     ) -> Option<Self::Request>;
 
     /// `BlindIssue(sk, Ĉ)`; `None` for `⊥`.
@@ -166,16 +179,16 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
     fn unblind(
         pp: &Self::Params,
         vk: &Self::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         pre: &Self::PreCredential,
-        tau: &E::ScalarField,
+        tau: &E::Scalar,
     ) -> Option<Self::Credential>;
 
     /// `Verify(vk, usk, σ)`, including the validity of every group element of `σ`.
     fn verify(
         pp: &Self::Params,
         vk: &Self::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         cred: &Self::Credential,
     ) -> bool;
 
@@ -183,7 +196,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
     fn rerand<R: RngCore + CryptoRng + ?Sized>(
         pp: &Self::Params,
         vk: &Self::VerificationKey,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         cred: &Self::Credential,
         rng: &mut R,
     ) -> (Self::Show, Self::ShowWitness);
@@ -211,7 +224,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
     ) -> Result<(), Error>;
 
     /// Pushes the values of the variables that [`Self::issuance_clauses`] allocated, in order.
-    fn issuance_witness(tau: &E::ScalarField, witness: &mut Witness<E::ScalarField>);
+    fn issuance_witness(tau: &E::Scalar, witness: &mut Witness<E::Scalar>);
 
     /// The public checks of `Π_Possess` on `(vk, σ*)`, for a key that has passed
     /// [`Self::admissible_key`] (the caller checks the key once), including the validity of
@@ -240,7 +253,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
     fn possession_witness(
         cred: &Self::Credential,
         omega: &Self::ShowWitness,
-        witness: &mut Witness<E::ScalarField>,
+        witness: &mut Witness<E::Scalar>,
     );
 }
 
@@ -254,7 +267,7 @@ pub trait Base<E: Pairing>: Sized + Clone + Debug + PartialEq + Eq + Send + Sync
 pub struct PS;
 
 /// `vk = (X̃, Ỹ, Y) = (g̃^x, g̃^y, g_1^y)`.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PSVerificationKey<E: Pairing> {
     /// `X̃ = g̃^x`.
     pub x2: E::G2,
@@ -264,12 +277,17 @@ pub struct PSVerificationKey<E: Pairing> {
     pub y1: E::G1,
 }
 
+canonical_fields!([E: Pairing] PSVerificationKey<E> { x2: element, y2: element, y1: element });
+
 /// `sk = (x, y)`; only `x` is needed to issue, so only `x` is kept. Secret: wiped on drop,
 /// redacted in `Debug`.
-#[derive(Zeroize, ZeroizeOnDrop, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
 pub struct PSSigningKey<E: Pairing> {
-    x: E::ScalarField,
+    x: E::Scalar,
 }
+
+canonical_fields!([E: Pairing] PSSigningKey<E> { x: scalar });
 
 impl<E: Pairing> Debug for PSSigningKey<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -278,7 +296,7 @@ impl<E: Pairing> Debug for PSSigningKey<E> {
 }
 
 /// A pair `(σ_1, σ_2)` of `G_1` elements: credential, pre-credential, or show.
-#[derive(Clone, Debug, PartialEq, Eq, Zeroize, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize)]
 pub struct PSPair<E: Pairing> {
     /// `σ_1`.
     pub s1: E::G1,
@@ -286,13 +304,18 @@ pub struct PSPair<E: Pairing> {
     pub s2: E::G1,
 }
 
+canonical_fields!([E: Pairing] PSPair<E> { s1: element, s2: element });
+
 /// The request `C = g_1^ρ Y^usk`.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct G1Request<E: Pairing>(pub E::G1);
+
+canonical_fields!([E: Pairing] G1Request<E> (element));
 
 /// The witness part `t` of the show randomness of `Σ-PS`. Secret: wiped on drop, redacted in
 /// `Debug`.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
 pub struct PSShowWitness<F: Zeroize>(F);
 
 impl<F: Zeroize> Debug for PSShowWitness<F> {
@@ -309,7 +332,7 @@ impl<E: Pairing> Base<E> for PS {
     type PreCredential = PSPair<E>;
     type Credential = PSPair<E>;
     type Show = PSPair<E>;
-    type ShowWitness = PSShowWitness<E::ScalarField>;
+    type ShowWitness = PSShowWitness<E::Scalar>;
     const NAME: &'static str = "PS";
     const UNBLIND_VERIFIES: bool = false;
     const ISSUANCE_VARIABLES: usize = 1;
@@ -327,8 +350,8 @@ impl<E: Pairing> Base<E> for PS {
         (): &(),
         rng: &mut R,
     ) -> (PSVerificationKey<E>, PSSigningKey<E>) {
-        let x = E::ScalarField::rand(rng);
-        let mut y: E::ScalarField = nonzero_scalar(rng);
+        let x = E::Scalar::uniform(rng);
+        let mut y: E::Scalar = nonzero_scalar(rng);
         let vk = PSVerificationKey {
             x2: E::G2::generator() * x,
             y2: E::G2::generator() * y,
@@ -340,8 +363,8 @@ impl<E: Pairing> Base<E> for PS {
 
     fn admissible_key((): &(), vk: &PSVerificationKey<E>) -> bool {
         is_valid(vk)
-            && !vk.y2.is_zero()
-            && !vk.y1.is_zero()
+            && !is_identity(&vk.y2)
+            && !is_identity(&vk.y1)
             && pairing_product_is_identity::<E>(&[
                 (vk.y1, E::G2::generator()),
                 (-E::G1::generator(), vk.y2),
@@ -355,10 +378,14 @@ impl<E: Pairing> Base<E> for PS {
     fn prepare_issue(
         (): &(),
         vk: &PSVerificationKey<E>,
-        usk: &E::ScalarField,
-        tau: &E::ScalarField,
+        usk: &E::Scalar,
+        tau: &E::Scalar,
     ) -> Option<G1Request<E>> {
-        Some(G1Request(E::G1::generator() * tau + vk.y1 * usk))
+        // C = g_1^τ Y^usk in one constant-time multi-scalar multiplication
+        let mut scalars = [*tau, *usk];
+        let c = E::G1::multi_scalar_mul(&[E::G1::generator(), vk.y1], &scalars);
+        scalars.zeroize();
+        Some(G1Request(c))
     }
 
     fn blind_issue<R: RngCore + CryptoRng + ?Sized>(
@@ -367,28 +394,31 @@ impl<E: Pairing> Base<E> for PS {
         request: &G1Request<E>,
         rng: &mut R,
     ) -> Option<PSPair<E>> {
-        if !is_valid(&request.0) {
+        if !request.0.is_valid() {
             return None;
         }
-        let mut u: E::ScalarField = nonzero_scalar(rng);
+        let mut u: E::Scalar = nonzero_scalar(rng);
+        // σ_2 = (g_1^x C)^u = g_1^{xu} C^u in one constant-time multi-scalar multiplication
+        let mut scalars = [sk.x * u, u];
         let pre = PSPair {
             s1: E::G1::generator() * u,
-            s2: (E::G1::generator() * sk.x + request.0) * u,
+            s2: E::G1::multi_scalar_mul(&[E::G1::generator(), request.0], &scalars),
         };
         u.zeroize();
+        scalars.zeroize();
         Some(pre)
     }
 
     fn unblind(
         (): &(),
         _vk: &PSVerificationKey<E>,
-        _usk: &E::ScalarField,
+        _usk: &E::Scalar,
         pre: &PSPair<E>,
-        tau: &E::ScalarField,
+        tau: &E::Scalar,
     ) -> Option<PSPair<E>> {
         // "Pre-credentials ... are pairs in G_1^2 with nonidentity first component"; `⊥` "on a
         // malformed input".
-        if !is_valid(pre) || pre.s1.is_zero() {
+        if !is_valid(pre) || is_identity(&pre.s1) {
             return None;
         }
         Some(PSPair {
@@ -397,9 +427,9 @@ impl<E: Pairing> Base<E> for PS {
         })
     }
 
-    fn verify((): &(), vk: &PSVerificationKey<E>, usk: &E::ScalarField, cred: &PSPair<E>) -> bool {
+    fn verify((): &(), vk: &PSVerificationKey<E>, usk: &E::Scalar, cred: &PSPair<E>) -> bool {
         is_valid(cred)
-            && !cred.s1.is_zero()
+            && !is_identity(&cred.s1)
             && pairing_product_is_identity::<E>(&[
                 (cred.s1, vk.x2 + vk.y2 * usk),
                 (-cred.s2, E::G2::generator()),
@@ -409,22 +439,25 @@ impl<E: Pairing> Base<E> for PS {
     fn rerand<R: RngCore + CryptoRng + ?Sized>(
         (): &(),
         _vk: &PSVerificationKey<E>,
-        _usk: &E::ScalarField,
+        _usk: &E::Scalar,
         cred: &PSPair<E>,
         rng: &mut R,
-    ) -> (PSPair<E>, PSShowWitness<E::ScalarField>) {
-        let mut r: E::ScalarField = nonzero_scalar(rng);
-        let t = PSShowWitness(E::ScalarField::rand(rng));
+    ) -> (PSPair<E>, PSShowWitness<E::Scalar>) {
+        let mut r: E::Scalar = nonzero_scalar(rng);
+        let t = PSShowWitness(E::Scalar::uniform(rng));
+        // σ'_2 = (σ_2 σ_1^t)^r = σ_2^r σ_1^{tr} in one constant-time multi-scalar multiplication
+        let mut scalars = [r, t.0 * r];
         let show = PSPair {
             s1: cred.s1 * r,
-            s2: (cred.s2 + cred.s1 * t.0) * r,
+            s2: E::G1::multi_scalar_mul(&[cred.s2, cred.s1], &scalars),
         };
         r.zeroize();
+        scalars.zeroize();
         (show, t)
     }
 
     fn issuance_public_check((): &(), _vk: &PSVerificationKey<E>, request: &G1Request<E>) -> bool {
-        is_valid(&request.0)
+        request.0.is_valid()
     }
 
     fn issuance_clauses(
@@ -442,12 +475,12 @@ impl<E: Pairing> Base<E> for PS {
         ))
     }
 
-    fn issuance_witness(tau: &E::ScalarField, witness: &mut Witness<E::ScalarField>) {
+    fn issuance_witness(tau: &E::Scalar, witness: &mut Witness<E::Scalar>) {
         witness.push(*tau);
     }
 
     fn possession_public_check((): &(), _vk: &PSVerificationKey<E>, show: &PSPair<E>) -> bool {
-        is_valid(show) && !show.s1.is_zero()
+        is_valid(show) && !is_identity(&show.s1)
     }
 
     fn possession_clauses(
@@ -459,7 +492,7 @@ impl<E: Pairing> Base<E> for PS {
     ) -> Result<(), Error> {
         let t = relation.alloc_scalar();
         let g2 = E::G2::generator();
-        let one = E::ScalarField::one();
+        let one = E::Scalar::ONE;
         // e(σ'_1, Ỹ)^usk · e(σ'_1, g̃)^t = e(σ'_2, g̃) · e(σ'_1, X̃)^{-1}: the inverse is the
         // coefficient −1 on the pair (σ'_1, X̃), so that σ'_1 itself is in the instance
         relation.add_gt(GtEquation {
@@ -470,8 +503,8 @@ impl<E: Pairing> Base<E> for PS {
 
     fn possession_witness(
         _cred: &PSPair<E>,
-        omega: &PSShowWitness<E::ScalarField>,
-        witness: &mut Witness<E::ScalarField>,
+        omega: &PSShowWitness<E::Scalar>,
+        witness: &mut Witness<E::Scalar>,
     ) {
         witness.push(omega.0);
     }
@@ -519,7 +552,7 @@ impl<H> PartialEq for BBS<H> {
 impl<H> Eq for BBS<H> {}
 
 /// The generators `h_0, h_u, h_r` of `pp`, derived by hashing fixed labels.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BBSParams<E: Pairing> {
     /// `h_0`.
     pub h0: E::G1,
@@ -529,21 +562,31 @@ pub struct BBSParams<E: Pairing> {
     pub hr: E::G1,
 }
 
+canonical_fields!([E: Pairing] BBSParams<E> { h0: element, hu: element, hr: element });
+
 impl<E: Pairing> BBSParams<E> {
-    /// `B(usk, ρ) = h_0 h_u^usk h_r^ρ`.
+    /// `B(usk, ρ) = h_0 h_u^usk h_r^ρ`, in constant time in `usk` and `ρ`.
     #[must_use]
-    pub fn b(&self, usk: &E::ScalarField, rho: &E::ScalarField) -> E::G1 {
-        self.h0 + self.hu * usk + self.hr * rho
+    pub fn b(&self, usk: &E::Scalar, rho: &E::Scalar) -> E::G1 {
+        let mut scalars = [*usk, *rho];
+        let b = self.h0 + E::G1::multi_scalar_mul(&[self.hu, self.hr], &scalars);
+        scalars.zeroize();
+        b
     }
 }
 
 /// `vk = X̃ = g̃^x`.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BBSVerificationKey<E: Pairing>(pub E::G2);
 
+canonical_fields!([E: Pairing] BBSVerificationKey<E> (element));
+
 /// `sk = x`. Secret: wiped on drop, redacted in `Debug`.
-#[derive(Zeroize, ZeroizeOnDrop, CanonicalSerialize, CanonicalDeserialize)]
-pub struct BBSSigningKey<E: Pairing>(pub(super) E::ScalarField);
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
+pub struct BBSSigningKey<E: Pairing>(pub(super) E::Scalar);
+
+canonical_fields!([E: Pairing] BBSSigningKey<E> (scalar));
 
 impl<E: Pairing> Debug for BBSSigningKey<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -552,25 +595,29 @@ impl<E: Pairing> Debug for BBSSigningKey<E> {
 }
 
 /// The pre-credential `(A, e)`.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BBSPreCredential<E: Pairing> {
     /// `A = C^{1/(x+e)}`.
     pub a: E::G1,
     /// `e`.
-    pub e: E::ScalarField,
+    pub e: E::Scalar,
 }
+
+canonical_fields!([E: Pairing] BBSPreCredential<E> { a: element, e: scalar });
 
 /// The credential `(A, e, ρ)`. Private to its holder; `ρ`, which the helper never sees, prints
 /// as `<redacted>`.
-#[derive(Clone, PartialEq, Eq, Zeroize, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Zeroize)]
 pub struct BBSCredential<E: Pairing> {
     /// `A`.
     pub a: E::G1,
     /// `e`.
-    pub e: E::ScalarField,
+    pub e: E::Scalar,
     /// The issuance randomness `ρ`.
-    pub rho: E::ScalarField,
+    pub rho: E::Scalar,
 }
+
+canonical_fields!([E: Pairing] BBSCredential<E> { a: element, e: scalar, rho: scalar });
 
 impl<E: Pairing> Debug for BBSCredential<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -583,7 +630,7 @@ impl<E: Pairing> Debug for BBSCredential<E> {
 }
 
 /// The show `(Ā, B̄, D)`.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BBSShow<E: Pairing> {
     /// `Ā = A^{r_1 r_2}`.
     pub a_bar: E::G1,
@@ -593,9 +640,12 @@ pub struct BBSShow<E: Pairing> {
     pub d: E::G1,
 }
 
+canonical_fields!([E: Pairing] BBSShow<E> { a_bar: element, b_bar: element, d: element });
+
 /// The witness part `(r_1, r_2)` of the show randomness. Secret: wiped on drop, redacted in
 /// `Debug`.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
 pub struct BBSShowWitness<F: Zeroize> {
     r1: F,
     r2: F,
@@ -615,7 +665,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     type PreCredential = BBSPreCredential<E>;
     type Credential = BBSCredential<E>;
     type Show = BBSShow<E>;
-    type ShowWitness = BBSShowWitness<E::ScalarField>;
+    type ShowWitness = BBSShowWitness<E::Scalar>;
     const NAME: &'static str = "BBS";
     const UNBLIND_VERIFIES: bool = true;
     const ISSUANCE_VARIABLES: usize = 1;
@@ -642,7 +692,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         if !is_valid(pp) {
             return Err(Error::InvalidGroupElement("pp_Σ"));
         }
-        if pp.h0.is_zero() || pp.hu.is_zero() || pp.hr.is_zero() {
+        if is_identity(&pp.h0) || is_identity(&pp.hu) || is_identity(&pp.hr) {
             return Err(Error::DegenerateInput("BBS generators"));
         }
         Ok(())
@@ -652,7 +702,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         _pp: &BBSParams<E>,
         rng: &mut R,
     ) -> (BBSVerificationKey<E>, BBSSigningKey<E>) {
-        let x = E::ScalarField::rand(rng);
+        let x = E::Scalar::uniform(rng);
         (BBSVerificationKey(E::G2::generator() * x), BBSSigningKey(x))
     }
 
@@ -671,11 +721,11 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     fn prepare_issue(
         pp: &BBSParams<E>,
         _vk: &BBSVerificationKey<E>,
-        usk: &E::ScalarField,
-        tau: &E::ScalarField,
+        usk: &E::Scalar,
+        tau: &E::Scalar,
     ) -> Option<G1Request<E>> {
         let c = pp.b(usk, tau);
-        (!c.is_zero()).then_some(G1Request(c))
+        (!is_identity(&c)).then_some(G1Request(c))
     }
 
     fn blind_issue<R: RngCore + CryptoRng + ?Sized>(
@@ -684,12 +734,13 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         request: &G1Request<E>,
         rng: &mut R,
     ) -> Option<BBSPreCredential<E>> {
-        if !is_valid(&request.0) || request.0.is_zero() {
+        if !request.0.is_valid() || is_identity(&request.0) {
             return None;
         }
         loop {
-            let e = E::ScalarField::rand(rng);
-            if let Some(mut inverse) = (sk.0 + e).inverse() {
+            let e = E::Scalar::uniform(rng);
+            // a constant-time inversion, which fails only for e = −x, with probability 1/p
+            if let Some(mut inverse) = Option::<E::Scalar>::from((sk.0 + e).invert()) {
                 let a = request.0 * inverse;
                 // With the public e, 1/(x+e) gives away x.
                 inverse.zeroize();
@@ -701,9 +752,9 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     fn unblind(
         pp: &BBSParams<E>,
         vk: &BBSVerificationKey<E>,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         pre: &BBSPreCredential<E>,
-        tau: &E::ScalarField,
+        tau: &E::Scalar,
     ) -> Option<BBSCredential<E>> {
         let cred = BBSCredential {
             a: pre.a,
@@ -716,13 +767,13 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     fn verify(
         pp: &BBSParams<E>,
         vk: &BBSVerificationKey<E>,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         cred: &BBSCredential<E>,
     ) -> bool {
         let b = pp.b(usk, &cred.rho);
         is_valid(cred)
-            && !cred.a.is_zero()
-            && !b.is_zero()
+            && !is_identity(&cred.a)
+            && !is_identity(&b)
             && pairing_product_is_identity::<E>(&[
                 (cred.a, vk.0 + E::G2::generator() * cred.e),
                 (-b, E::G2::generator()),
@@ -732,17 +783,23 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     fn rerand<R: RngCore + CryptoRng + ?Sized>(
         pp: &BBSParams<E>,
         _vk: &BBSVerificationKey<E>,
-        usk: &E::ScalarField,
+        usk: &E::Scalar,
         cred: &BBSCredential<E>,
         rng: &mut R,
-    ) -> (BBSShow<E>, BBSShowWitness<E::ScalarField>) {
+    ) -> (BBSShow<E>, BBSShowWitness<E::Scalar>) {
         let omega = BBSShowWitness {
             r1: nonzero_scalar(rng),
             r2: nonzero_scalar(rng),
         };
-        let d = pp.b(usk, &cred.rho) * omega.r2;
+        // D = B(usk, ρ)^{r_2} = h_0^{r_2} h_u^{usk r_2} h_r^{ρ r_2} and B̄ = D^{r_1} Ā^{-e}, each in
+        // one constant-time multi-scalar multiplication
+        let mut scalars = [omega.r2, *usk * omega.r2, cred.rho * omega.r2];
+        let d = E::G1::multi_scalar_mul(&[pp.h0, pp.hu, pp.hr], &scalars);
+        scalars.zeroize();
         let a_bar = cred.a * (omega.r1 * omega.r2);
-        let b_bar = d * omega.r1 - a_bar * cred.e;
+        let mut scalars = [omega.r1, -cred.e];
+        let b_bar = E::G1::multi_scalar_mul(&[d, a_bar], &scalars);
+        scalars.zeroize();
         (BBSShow { a_bar, b_bar, d }, omega)
     }
 
@@ -751,7 +808,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         _vk: &BBSVerificationKey<E>,
         request: &G1Request<E>,
     ) -> bool {
-        is_valid(&request.0) && !request.0.is_zero()
+        request.0.is_valid() && !is_identity(&request.0)
     }
 
     fn issuance_clauses(
@@ -762,7 +819,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         usk: ScalarVar,
     ) -> Result<(), Error> {
         let rho = relation.alloc_scalar();
-        let one = E::ScalarField::one();
+        let one = E::Scalar::ONE;
         // C h_0^{-1} = h_u^usk h_r^ρ: the image terms (C, 1) and (h_0, −1), so that C and h_0
         // are each in the instance
         relation.add_g1(LinearEquation {
@@ -771,7 +828,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         })
     }
 
-    fn issuance_witness(tau: &E::ScalarField, witness: &mut Witness<E::ScalarField>) {
+    fn issuance_witness(tau: &E::Scalar, witness: &mut Witness<E::Scalar>) {
         witness.push(*tau);
     }
 
@@ -781,8 +838,8 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         show: &BBSShow<E>,
     ) -> bool {
         is_valid(show)
-            && !show.a_bar.is_zero()
-            && !show.d.is_zero()
+            && !is_identity(&show.a_bar)
+            && !is_identity(&show.d)
             && pairing_product_is_identity::<E>(&[
                 (show.a_bar, vk.0),
                 (-show.b_bar, E::G2::generator()),
@@ -798,7 +855,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
     ) -> Result<(), Error> {
         let vars = relation.alloc_scalars(6);
         let (rho, r1, e, r3, u, v) = (vars[0], vars[1], vars[2], vars[3], vars[4], vars[5]);
-        let one = E::ScalarField::one();
+        let one = E::Scalar::ONE;
         // The negative exponents are coefficients −1 on the elements themselves.
         // B̄ = D^{r_1} Ā^{-e}
         relation.add_g1(LinearEquation {
@@ -819,15 +876,15 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
 
     fn possession_witness(
         cred: &BBSCredential<E>,
-        omega: &BBSShowWitness<E::ScalarField>,
-        witness: &mut Witness<E::ScalarField>,
+        omega: &BBSShowWitness<E::Scalar>,
+        witness: &mut Witness<E::Scalar>,
     ) {
         // (ρ, r_1, e, r_3 = 1/r_2, u = 1/r_1, v = e·u); r_1, r_2 are nonzero by `rerand`
-        let mut u = omega.r1.inverse().unwrap_or_default();
+        let mut u = omega.r1.invert().unwrap_or(E::Scalar::ZERO);
         witness.push(cred.rho);
         witness.push(omega.r1);
         witness.push(cred.e);
-        witness.push(omega.r2.inverse().unwrap_or_default());
+        witness.push(omega.r2.invert().unwrap_or(E::Scalar::ZERO));
         witness.push(u);
         witness.push(cred.e * u);
         u.zeroize();

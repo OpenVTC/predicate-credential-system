@@ -6,9 +6,9 @@ edition = "2024"
 rust-version = "1.95.0"
 license = "MIT"
 # Original author of the research implementation this crate is forked from
-# (https://github.com/etairi/predicate-credential-system, base commit 5d11dc4).
+# (https://github.com/etairi/predicate-credential-system, base commit 4521a8b).
 authors = ["Erkan Tairi"]
-description = "Rust implementation of predicate credentials (PCreds): the protocol of the ideal functionality F_PCreds, generic over its building blocks, with pairing-based (sigma-protocol) and lattice-based (Jali) instantiations"
+description = "Rust implementation of predicate credentials (PCreds): the protocol of the ideal functionality F_PCreds, generic over its building blocks, with pairing-based (sigma-protocol), lattice-based (Jali) and multivariate (UOV with VOLE-in-the-head proofs) instantiations"
 readme = "README.md"
 repository = "https://github.com/OpenVTC/predicate-credential-system"
 keywords = ["cryptography", "credentials", "zero-knowledge", "sigma-protocols", "pairing"]
@@ -22,19 +22,34 @@ members = ["demo"]
 # docs.rs (and `cargo docs`, see .cargo/config.toml): document the optional `serde` layer, load
 # KaTeX so that the formulas render, and mark feature-gated items (`--cfg docsrs`, nightly only).
 [package.metadata.docs.rs]
-features = ["serde", "jali", "lattice"]
+features = ["serde", "jali", "lattice", "uov"]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html", "--cfg", "docsrs"]
 
-# arkworks 0.6.0. The crate is std-only, so `std` is switched on directly instead of being
-# forwarded through a crate feature.
 [dependencies]
-ark-ec        = { version = "0.6.0", default-features = false, features = ["std"] }
-ark-ff        = { version = "0.6.0", default-features = false, features = ["std"] }
+# BLS12-381 for the pairing-based instantiations: `bls12_381_plus`, a fork of zkcrypto's
+# `bls12_381` whose operations are constant time unless noted (screened by benches/dudect.rs) and
+# which encodes G_T, which this crate's proofs hash. Pinned to one release: read the diff of a new
+# release before moving (one maintainer). 0.10.0 dropped `crypto-bigint` 0.5 (RUSTSEC-2026-0387).
+# 0.10.1 takes `elliptic-curve-tools` 0.4.0, whose constant-time multi-scalar multiplication wipes
+# the signed digits it derives from the scalars.
+# The crate is written against zkcrypto's `ff` and `group` 0.14 traits (module `curve`), which
+# `bls12_381_plus` implements, so that another implementation of these traits can replace it.
+bls12_381_plus = "=0.10.1"
+ff            = { version = "0.14", default-features = false }
+group         = { version = "0.14", default-features = false, features = ["alloc"] }
+# RFC 9380 `expand_message_xmd` with SHA-256 for `bls12_381_plus`'s hash to G_1 and G_2, whose
+# interface takes `hash2curve` 0.14 and `sha2` 0.11 (renamed: this crate's own hashing stays on
+# `sha2` 0.10).
+hash2curve    = { version = "0.14", default-features = false }
+sha2-0-11     = { package = "sha2", version = "0.11", default-features = false }
+sha2          = { version = "0.10", default-features = false, features = ["std"] }
+# The random number generator traits of every randomized algorithm (`RngCore + CryptoRng`), those
+# of rand 0.8.
+rand_core     = { version = "0.6", default-features = false }
+# arkworks' serialization framework (`CanonicalSerialize`, the wire format of every protocol
+# object) and `ark-std`, which the lattice instantiation still uses. Neither does arithmetic.
 ark-serialize = { version = "0.6.0", default-features = false, features = ["derive", "std"] }
 ark-std       = { version = "0.6.0", default-features = false, features = ["std"] }
-ark-bls12-381 = { version = "0.6.0", default-features = false, features = ["curve", "std"] }
-# MUST stay 0.10: ark-ff's `DefaultFieldHasher` is tied to `digest 0.10`.
-sha2          = { version = "0.10", default-features = false, features = ["std"] }
 zeroize       = { version = "1", default-features = false, features = ["std", "derive"] }
 thiserror     = "2"
 # Optional JSON-friendly representations (feature `serde`): multibase base58btc strings, the
@@ -45,16 +60,34 @@ multibase     = { version = "0.9", optional = true }
 # (https://crates.io/crates/jali), the proof backend of the lattice instantiation (feature
 # `lattice`). Re-exported as `predicate_credential_system::jali`. Pinned to one release:
 # `lattice::JALI_VERSION` repeats it and enters the digest of the lattice `pp` (a unit test keeps
-# the two equal). 0.3.0 proves and verifies faster and keeps the proofs and transcripts of
-# 0.2.0, but as the version enters the digest of `pp`, the lattice proofs of this crate change
-# with it. 0.2.0 runs every proof on the duplex-sponge transcript of
-# draft-irtf-cfrg-fiat-shamir-04 with fixed-width proof fields, so its proofs are not those of
-# 0.1.x. 0.1.1 added the straight-line extractable mode of feature `lattice-extractable`.
-jali          = { version = "=0.3.0", optional = true }
+# the two equal). 0.3.1 to 0.3.4 prove and verify faster and keep the proofs and transcripts of
+# 0.3.0, which kept those of 0.2.0, but as the version enters the digest of `pp`, the lattice
+# proofs of this crate change with it. From 0.3.4 Jali's `simd` feature is on by default: its
+# kernels are chosen at run time, and the environment variable `JALI_SCALAR` keeps the scalar
+# code. 0.2.0 runs every proof on the duplex-sponge transcript of draft-irtf-cfrg-fiat-shamir-04
+# with fixed-width proof fields, so its proofs are not those of 0.1.x. 0.1.1 added the
+# straight-line extractable mode of feature `lattice-extractable`. 0.3.5 keeps the proofs of 0.3.4
+# and adds the provers with the seed by reference, which the lattice backend calls. 0.4.0 keeps
+# them again and adds the features `constant-time` and `zeroize`, which this crate's features of
+# the same names select (Jali's `simd` stays on). 0.4.1 keeps them once more, takes the bits of
+# its witness mapping without a branch on x86-64, and adds the feature `ctgrind`, which this
+# crate's feature of the same name selects.
+jali          = { version = "=0.4.1", optional = true, default-features = false }
 # Optional (feature `lattice`): NTRU trapdoors (TrapGen, SampPre at arbitrary targets, exact
 # arithmetic in R_q for q = 5 mod 8) for the credential base Σ-vSIS
-# (https://crates.io/crates/ntru-trapdoor). Pinned to one release, as Jali is.
-ntru-trapdoor = { version = "=0.1.1", optional = true }
+# (https://crates.io/crates/ntru-trapdoor). Pinned to one release, as Jali is. 0.1.2 and 0.1.3
+# give the same keys, preimages, products and encodings as 0.1.1, faster. 0.1.2 added
+# `trapgen_expanded` and `PreparedRqPoly::mul_ternary`, which `Σ-vSIS` uses. 0.1.3 removes a
+# branch on the draw from the base sampler of `Params::PCS`, the parameters of `Σ-vSIS`, and adds
+# an opt-in `simd` feature, which this crate does not enable. 0.1.4 gives the same outputs again,
+# takes the floors and roundings of `SampPre` without library calls, masks its Bernoulli estimate
+# and reduces without a division. 0.2.0 makes `SampPre` at `Params::PCS` constant time (its
+# sampler at version 2, the seed label `v2`), so its preimages, hence the credentials of
+# `Σ-vSIS`, differ from those of 0.1.4, and adds the features `constant-time` and `zeroize`,
+# which this crate's features of the same names select. 0.2.1 gives the same outputs, generates
+# keys and expands them in constant time with the feature `constant-time`, and adds the feature
+# `ctgrind`, which this crate's feature of the same name selects.
+ntru-trapdoor = { version = "=0.2.1", optional = true, default-features = false }
 # SHAKE128, RustCrypto's `shake`: the duplex sponge of the Fiat–Shamir transform of the sigma
 # protocols (draft-irtf-cfrg-fiat-shamir-04, suite SHAKE128, module `hash::duplex_sponge`), and
 # with the feature `lattice` the random oracles of the lattice instantiation (H_mat, the
@@ -62,6 +95,23 @@ ntru-trapdoor = { version = "=0.1.1", optional = true }
 # Jali exposes only a fixed-format SHAKE128 stream (`rand::ShakePrg`) and ntru-trapdoor only a
 # `hazmat` SHAKE256 without a stability promise.
 shake         = "0.1"
+# Optional (feature `uov`, on by default): the UOV signature scheme of the NIST round-3 specification
+# (quadric-uov, imported as `uov`: uov-Ip, byte compatible with the reference code) and the
+# VOLE-in-the-head proof system (voleith, the FAEST v2 building blocks with constraints of any
+# degree), behind the instantiation Σ-UOV + Tag_Hash. Unlike this crate, they use `unsafe` code,
+# for vector instructions (docs/design-notes.md, "The UOV instantiation"). Pinned to one release,
+# like Jali and ntru-trapdoor.
+uov           = { package = "quadric-uov", version = "=0.1.0", optional = true, default-features = false }
+voleith       = { version = "=0.1.0", optional = true, default-features = false }
+# Optional (features `uov` and `lattice`): equality without an early exit (`ConstantTimeEq`) for
+# the secrets of the UOV and lattice instantiations. Already in Cargo.lock through bls12_381_plus
+# (same version, no new crate).
+subtle        = { version = "2.6", optional = true, default-features = false }
+# Optional (features `lattice` and `uov`, whose code alone uses it): Arm's DIT around the
+# computations on secrets (with the feature `constant-time`), the hooks of the constant-time check
+# under Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use
+# `unsafe` code for them.
+side-channel-toolkit = { version = "0.1.1", optional = true, default-features = false, features = ["std"] }
 # Optional (feature `parallel`): rayon, for the attestation verifications of a credential request
 # (`pcreds::Protocol::evaluate_request`), which then run in parallel. Already in Cargo.lock through
 # arkworks and Jali (same version, no new crate); it has no default features.
@@ -70,10 +120,10 @@ rayon         = { version = "1", optional = true, default-features = false }
 [dev-dependencies]
 # The crate itself with its test helpers switched on, so that `cargo test` compiles unit AND
 # integration tests against `hash::testing` without anyone having to pass `--features test-utils`.
-predicate-credential-system = { path = ".", features = ["test-utils", "serde", "jali", "lattice"] }
-# Second pairing engine: shows that the library code is generic over `E: Pairing`.
-ark-bn254 = "0.6.0"
-# MUST stay 0.8: `ark_std::rand` re-exports rand 0.8, newer RNGs do not satisfy its traits.
+# Without its default features, so that `--no-default-features` turns `constant-time` and
+# `zeroize` off in the tests as well.
+predicate-credential-system = { path = ".", default-features = false, features = ["test-utils", "serde", "jali", "lattice", "uov"] }
+# MUST stay 0.8: the crate's generators implement the rand_core 0.6 traits (those of rand 0.8).
 rand      = { version = "0.8", features = ["std", "std_rng"] }
 criterion = "0.8"
 serde_json = "1"
@@ -83,6 +133,11 @@ affinidi-bbs = "=0.3.3"
 # Thread pools of a chosen width for tests/lattice_parallel.rs (the attestation verifications run
 # in batches of the pool's width). Already in Cargo.lock (criterion, arkworks, Jali).
 rayon     = "1"
+
+# The cycle counter of benches/dudect.rs (`DUDECT_CYCLES=1`, `perf_event_open`). Already in
+# Cargo.lock.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 # Benchmarks (criterion). Each one first prints the sizes of the objects it handles.
 # `pcreds`: every party's algorithms of the protocol at k = 5 for every pairing-based base/tag
@@ -101,22 +156,78 @@ name = "lattice"
 harness = false
 required-features = ["lattice"]
 
+# `uov`: the UOV instantiation (Σ-UOV, Tag_Hash and the protocol at the UOV backend at k = 5, in
+# both variants).
+[[bench]]
+name = "uov"
+harness = false
+required-features = ["uov"]
+
+# `dudect`: a constant-time screening (fixed against random secrets, Welch's t-test) of the
+# `bls12_381_plus` primitives that the crate calls with secrets and of the crate's
+# secret-dependent operations, and with `--features lattice` of the lattice ones.
+[[bench]]
+name = "dudect"
+harness = false
+# Not run by `cargo test --all-targets`, since the screening takes hours: `cargo bench --bench
+# dudect` runs it.
+test = false
+
 # A cost probe of the lattice instantiation by retired instructions (docs/testing-and-benchmarks.md,
 # "The extractable build").
 [[example]]
 name = "lattice_costs"
 required-features = ["lattice"]
 
+# The constant-time check of the UOV instantiation under Valgrind (tests/ct_valgrind.rs): run
+# natively, it checks nothing.
+[[test]]
+name = "ct_valgrind"
+harness = false
+required-features = ["uov", "constant-time"]
+
+# A probe of the costs of the UOV backend (phase timings of `voleith` with `VOLEITH_TRACE=1`).
+[[example]]
+name = "uov_probe"
+required-features = ["uov"]
+
 [features]
-default     = []
-# rayon-based parallelism inside arkworks (MSM, batch normalisation, batch checks), inside Jali's
-# prover and verifier when Jali is enabled (its outputs do not depend on the thread count), and
+default     = ["constant-time", "zeroize", "simd", "uov"]
+# On by default: turn it off only where nobody who must not learn a secret can time the code
+# (README, "Constant time"). The constant-time measures that cost time. In the pairing-based
+# code, the constant-time multi-scalar multiplication of the sums with secret scalars
+# (`PrimeGroup::multi_scalar_mul`, which without the feature is the variable-time one). In the
+# UOV instantiation, Arm's DIT around its computations on secrets, the masked search for a pivot
+# of its Gaussian elimination, the comparison of its secret keys without an early exit, and the
+# products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (`uov` and
+# `voleith`). Without it UOV signing takes 16 to 24 % less time. In the lattice instantiation,
+# the features of the same name of Jali (its sampler, rejection tests, products with secrets,
+# witness mapping, modular arithmetic and Arm's DIT around its provers) and of `ntru-trapdoor`
+# (the tie test of its base draw, the Bernoulli threshold on every trial, the comparison of
+# preimages, the full scan of its key-generation sampler and Arm's DIT around SampPre). The
+# measures that cost nothing stay: constant-time comparisons, masked reductions, and the
+# constant-time scalar multiplications of the curve library.
+constant-time = ["uov?/constant-time", "voleith?/constant-time", "jali?/constant-time", "ntru-trapdoor?/constant-time"]
+# The hooks of side-channel-toolkit (in this crate, quadric-uov and voleith), Jali and
+# ntru-trapdoor as Valgrind's client requests, for the check of `tests/ct_valgrind.rs`
+# (docs/constant-time.md).
+ctgrind = ["uov?/ctgrind", "voleith?/ctgrind", "side-channel-toolkit?/ctgrind", "jali?/ctgrind", "ntru-trapdoor?/ctgrind"]
+# The wiping that happens by itself: the secrets of every instantiation on drop (`wipe`), the
+# temporaries of their operations, the stack after UOV signing and proving, and the SHAKE
+# sponges. Explicit calls of `zeroize` and the `Zeroizing` buffers that the API returns (the
+# encodings of secrets) wipe either way, and so do Jali's and `ntru-trapdoor`'s, through their
+# features of the same name.
+zeroize = ["uov?/zeroize", "voleith?/zeroize", "side-channel-toolkit?/zeroize", "shake/zeroize", "jali?/zeroize", "ntru-trapdoor?/zeroize"]
+# rayon-based parallelism inside Jali's prover and verifier when Jali is enabled (its outputs do not depend on the thread count), and
 # across the attestation verifications of a credential request (`Protocol::evaluate_request`):
 # the same verdicts, in batches no wider than the rayon pool (a lattice attestation holds up to
 # about 0.7 GB while it is verified).
-parallel    = ["ark-ec/parallel", "ark-ff/parallel", "ark-std/parallel", "ark-serialize/parallel", "jali?/parallel", "dep:rayon"]
-# x86_64 (bmi2 + adx) assembly backend of ark-ff; a no-op on other targets.
-asm         = ["ark-ff/asm"]
+parallel    = ["ark-std/parallel", "ark-serialize/parallel", "jali?/parallel", "ntru-trapdoor?/parallel", "dep:rayon", "side-channel-toolkit?/rayon"]
+# On by default: the vector kernels of Jali (AVX-512, BMI1 and BMI2 on x86-64) and of
+# ntru-trapdoor (AVX2 and AVX-512 on x86-64, NEON and the SHA3 extension on AArch64), chosen at
+# run time when the processor has the instructions, with the portable code otherwise. They return
+# the outputs of the portable code, so that nothing a party sends depends on its processor.
+simd        = ["jali?/simd", "ntru-trapdoor?/simd"]
 # Nested wall-clock timings from `ark_std::{start_timer, end_timer}`.
 print-trace = ["ark-std/print-trace"]
 # TEST HELPERS ONLY, never enable in a deployment: exposes the INSECURE hash-to-group oracle
@@ -127,7 +238,7 @@ test-utils  = []
 serde       = ["dep:serde", "dep:multibase"]
 # The lattice zero-knowledge library Jali (github.com/etairi/jali), re-exported as `jali`.
 jali        = ["dep:jali"]
-# The post-quantum (lattice) instantiation: the backend `pcreds::lattice::LatticeBackend` with the
+# Off by default: the post-quantum (lattice) instantiation, the backend `pcreds::lattice::LatticeBackend` with the
 # credential base Σ-vSIS (`pcreds::lattice::base`), the tag `kiprf::LWR` (short-key Tag_LWR) and
 # the module `lattice`. Jali's `serde` loads the embedded parameter sets (`TboxParams::from_json`)
 # and exports the statements to Jali's parameter tool (`tools/lattice/sets/`). Its proofs are
@@ -135,12 +246,18 @@ jali        = ["dep:jali"]
 # transform, classical random-oracle model) instead of plain Fiat–Shamir, so that an extractor
 # holding a trapdoor of a key that the random oracle outputs recovers the witness from a single
 # proof, without rewinding. The pairing instantiation keeps plain Fiat–Shamir.
-lattice     = ["jali", "jali/serde", "dep:ntru-trapdoor"]
+lattice     = ["jali", "jali/serde", "dep:ntru-trapdoor", "dep:subtle", "dep:side-channel-toolkit"]
+# On by default: the post-quantum instantiation from multivariate signatures and hashes, the backend
+# `pcreds::uov::UovBackend` with the credential base Σ-UOV (UOV uov-Ip signing a hash commitment
+# to `usk`), the tag `kiprf::TagHash` (SHAKE256) and VOLE-in-the-head proofs of the four relations
+# (`voleith`), in the variants `uov::Small` (FAEST-128s parameters) and `uov::Fast` (FAEST-128f).
+uov         = ["dep:uov", "dep:voleith", "dep:subtle", "dep:side-channel-toolkit"]
 # The lattice instantiation with plain Fiat–Shamir proofs instead of the straight-line extractable
 # ones, extracted by rewinding only. The proofs are 5.6 to 7.1 times shorter (`lattice::sets`).
 # The mode changes the lattice proofs, their bounds and the digest of the lattice `pp`, so every
 # party of a deployment builds with the same choice: the two builds refuse each other's parameters
-# and proofs. `lattice-extractable` overrides it.
+# and proofs. `lattice-extractable` overrides it. These proofs lack the straight-line extraction
+# that the protocol needs: the mode is for measurements, not for deployments.
 lattice-plain = ["lattice"]
 # The straight-line extractable proofs, which `lattice` proves by default since the plain mode
 # moved to `lattice-plain`, kept so that the commands of earlier versions build the same mode. It

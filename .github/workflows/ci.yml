@@ -43,10 +43,12 @@ jobs:
       # (trust-tasks-rs, dtg-credentials, reqwest/rustls, ...), which would make every
       # PR pay for compiling it. See the `test` job below.
       # `--all-features` includes `lattice-extractable`, which overrides `lattice-plain`, so it
-      # lints the default, straight-line extractable lattice build, and the second run lints the
-      # plain one.
+      # lints the default lattice build, with Katsumata's transform. The second run lints the
+      # build with `lattice-plain` and `parallel`, and the third the code with the default
+      # features `constant-time`, `zeroize` and `simd` off.
       - run: cargo clippy -p predicate-credential-system --all-targets --all-features -- -D warnings
       - run: cargo clippy -p predicate-credential-system --all-targets --features serde,jali,lattice-plain,parallel,test-utils -- -D warnings
+      - run: cargo clippy -p predicate-credential-system --all-targets --no-default-features --features serde,jali,lattice,uov,test-utils -- -D warnings
 
   test:
     name: Test
@@ -65,13 +67,22 @@ jobs:
       # crate nothing here publishes or ships. Run `cargo test -p pcs-vetting-prototype`
       # locally (see demo/README.md) before changing `demo/`.
       - run: cargo test -p predicate-credential-system --all-features --all-targets
-      # The same suite in the plain lattice build.
+      # The same suite with the shorter lattice proofs of `lattice-plain`.
       - run: cargo test -p predicate-credential-system --features lattice-plain
+      # The default features `constant-time`, `zeroize` and `simd` off: the pairing-based code,
+      # the light lattice unit tests and the UOV instantiation.
+      - run: cargo test -p predicate-credential-system --no-default-features --features serde,test-utils --lib
+      - run: cargo test -p predicate-credential-system --no-default-features --features lattice,test-utils --lib lattice
+      - run: cargo test -p predicate-credential-system --no-default-features --features uov,test-utils --lib uov
+      - run: cargo test -p predicate-credential-system --no-default-features --features uov,test-utils --test uov_protocol
+      # The lattice proofs in side-channel-toolkit's pool, whose threads keep Arm's DIT set
+      # (`parallel` with the default `constant-time`).
+      - run: cargo test -p predicate-credential-system --features parallel --lib lattice
 
-  # `default = []`, so this is the only job that ever builds the library with
-  # no features at all; the dev-dependency on itself (test-utils, serde, jali and lattice)
-  # means the test targets always pull those in regardless of this flag. Scoped to the library:
-  # `demo/` has no features of its own.
+  # The default features (`constant-time`, `zeroize`, `simd`, `uov`) all off, so this is the only job
+  # that builds the library with no features at all. The dev-dependency on itself (test-utils,
+  # serde, jali, lattice and uov) means the test targets always pull those in regardless of this
+  # flag. Scoped to the library: `demo/` has no features of its own.
   no-default-features:
     name: No default features
     runs-on: ubuntu-latest
@@ -98,8 +109,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      # The features docs.rs documents, and the plain lattice build.
-      - run: cargo doc --no-deps -p predicate-credential-system --features serde,jali,lattice
+      # The features docs.rs documents, and the build with `lattice-plain`.
+      - run: cargo doc --no-deps -p predicate-credential-system --features serde,jali,lattice,uov
       - run: cargo doc --no-deps -p predicate-credential-system --features serde,jali,lattice-plain
 
   # The published crate's MSRV commitment; `demo/` (never published) is not held to it.
@@ -131,9 +142,9 @@ jobs:
       - run: cargo package -p predicate-credential-system --locked
 
   # The lattice backend end to end at k = 1 with real Jali proofs (seconds and up to about
-  # 0.7 GB each), in release, in the default extractable and in the plain build, and the check
-  # that each build proves and verifies in its own mode only. The other heavy lattice suites
-  # are `#[ignore]`d and run by hand (README, "Building and testing").
+  # 0.7 GB each), in release, in the default build and with `lattice-plain`, and the check that
+  # each build proves and verifies in its own mode only. The other heavy lattice suites are
+  # `#[ignore]`d and run by hand (README, "Building and testing").
   lattice:
     name: Lattice
     runs-on: ubuntu-latest
@@ -149,3 +160,58 @@ jobs:
       - run: cargo test -p predicate-credential-system --locked --release --features lattice --lib proofs_are_in_the_mode_of_the_build
       - run: cargo test -p predicate-credential-system --locked --release --features lattice-plain --test lattice_protocol quick_end_to_end_k1
       - run: cargo test -p predicate-credential-system --locked --release --features lattice-plain --lib proofs_are_in_the_mode_of_the_build
+
+  # The constant-time check of the UOV instantiation: with the features `constant-time` and
+  # `ctgrind` the secrets are undefined to Valgrind's Memcheck, which then reports every branch
+  # and every memory address that depends on them in the x86-64 release binary as built here
+  # (with the SSSE3 and PCLMULQDQ paths where the runner has them, as every current one does),
+  # but for the decisions that the code reveals on purpose and marks public. The protocol runs
+  # with each of the four variants, and refuses three invalid inputs (tests/ct_valgrind.rs).
+  ct-valgrind:
+    name: Constant time (UOV)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo test -p predicate-credential-system --locked --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run
+      - name: valgrind --tool=memcheck
+        run: |
+          bin=$(cargo test -p predicate-credential-system --locked --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ct_valgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+
+  # The same check of the lattice instantiation (the variant `lattice`): with the features
+  # `ctgrind` of Jali and `ntru-trapdoor`, which mark public what their protocols reveal by
+  # design, it reports nothing, the helper's key generation with the constant-time NTRUSolve
+  # included. About 25 minutes under Valgrind on an AMD EPYC.
+  ct-valgrind-lattice:
+    name: Constant time (lattice)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CT_VALGRIND_VARIANTS: lattice
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo test -p predicate-credential-system --locked --release --features lattice,constant-time,ctgrind --test ct_valgrind --no-run
+      - name: valgrind --tool=memcheck
+        run: |
+          bin=$(cargo test -p predicate-credential-system --locked --release --features lattice,constant-time,ctgrind --test ct_valgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ct_valgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"

@@ -38,18 +38,20 @@
 //!
 //! # Side channels
 //!
-//! Performance comes first. The ring arithmetic of `ntru-trapdoor` uses masks, and `SampPre`
-//! keeps fn-dsa's isochronous sampler structure, but `SampPre`'s floating-point arithmetic and
-//! rejection loops, key generation and all of Jali (arithmetic, sampling, rejection, decoding)
-//! run in variable time.
+//! With the feature `constant-time`, on by default, Jali 0.4.1 and `ntru-trapdoor` 0.2.1 run in
+//! constant time as far as checked, as their documentation states: the samplers, the rejection
+//! tests, the products with secret polynomials, the arithmetic, the witness mapping, and the
+//! helper's key generation and the expansion of its key. This module's own reductions and
+//! comparisons of secrets use masks. Without the feature they run in variable time
+//! (docs/constant-time.md, "The lattice instantiation").
 
 pub mod oracles;
 pub mod ring;
 pub mod sets;
 pub(crate) mod xof;
 
+use crate::wipe::Secret;
 use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::Zeroizing;
 
 pub use self::ring::{Rq, Ternary};
 use crate::error::Error;
@@ -98,7 +100,7 @@ pub const E_COUNT: usize = M.div_ceil(E_DEG);
 pub const Q_MAX: u64 = 1 << 48;
 /// The Jali release this crate is built against and pins exactly (`Cargo.toml`). It enters the
 /// digest of the lattice `pp`: Jali promises no stability of its proof encoding or transcripts.
-pub const JALI_VERSION: &str = "0.3.0";
+pub const JALI_VERSION: &str = "0.4.1";
 /// Whether the lattice proofs of this build are straight-line extractable: Jali's extractable
 /// mode (Katsumata's transform, CRYPTO 2021, in the classical random-oracle model) by default,
 /// plain Fiat–Shamir with the feature `lattice-plain` unless `lattice-extractable` overrides it.
@@ -134,8 +136,8 @@ const _: () = {
 /// drop: the seed bridge from the crate's rand-0.8 RNG to the seeded entry points of Jali
 /// (`Compiled::prove_bytes_with_seed`) and of `ntru-trapdoor` (`trapgen`, `samp_pre`). Draw one
 /// per call and never reuse it.
-pub(crate) fn fresh_seed<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Zeroizing<[u8; 32]> {
-    let mut seed = Zeroizing::new([0u8; 32]);
+pub(crate) fn fresh_seed<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Secret<[u8; 32]> {
+    let mut seed = Secret::new([0u8; 32]);
     rng.fill_bytes(&mut *seed);
     seed
 }

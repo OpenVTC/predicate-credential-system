@@ -21,31 +21,37 @@
 //!   `K + x = 0`, range `T = G_1 \ {1}`, clause `t^K = g_1 t^{-x}` (base `t`, target
 //!   `g_1 − x·t`), with a generator `g_1` of the deployment;
 //! * `LWR` = the short-key `Tag_LWR` (§6.1.3, feature `lattice`), used by the post-quantum
-//!   instantiation.
+//!   instantiation;
+//! * `TagHash` = `Tag_Hash` (`sec:inst-tag-hash`, feature `uov`): `H_tag(k ‖ x)` with SHAKE256,
+//!   the tag of the UOV instantiation.
 
 pub mod ddh;
 pub mod dy;
+#[cfg(feature = "uov")]
+pub mod hash;
 #[cfg(feature = "lattice")]
 pub mod lwr;
 
 use core::fmt::Debug;
 
-use ark_ec::PrimeGroup;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use ark_std::rand::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, RngCore};
 use zeroize::Zeroize;
 
+#[cfg(feature = "uov")]
+pub use self::hash::TagHash;
 #[cfg(feature = "lattice")]
 pub use self::lwr::LWR;
 pub use self::{ddh::DDH, dy::DY};
 use crate::{
+    curve::PrimeGroup,
     error::Error,
     hash::Transcript,
     sigma::{FSProof, GroupRelation, LinearEquation, ScalarVar, Witness, fiat_shamir},
 };
 
 /// The scalar field of the group a sigma-friendly tag lives in; its key and input space.
-pub type Scalar<T> = <<T as SigmaFriendlyKIPRF>::Group as PrimeGroup>::ScalarField;
+pub type Scalar<T> = <<T as SigmaFriendlyKIPRF>::Group as group::Group>::Scalar;
 
 /// A key-injective PRF `(TagKeyGen, TagEval)` with key space `K`, domain `X` and range `T`
 /// (Def. "Key-injective PRF", §4.1).
@@ -201,8 +207,8 @@ fn tag_proof_context<T: SigmaFriendlyKIPRF + CanonicalSerialize>(
 ) -> Result<Vec<u8>, Error> {
     let mut transcript = Transcript::new(TAG_PROOF_SUFFIX);
     transcript.append_serializable(b"pp-tag", prf)?;
-    transcript.append_serializable(b"tag", tag)?;
-    transcript.append_serializable(b"input", input)?;
+    transcript.append_element(b"tag", tag);
+    transcript.append_scalar(b"input", input);
     transcript.append_bytes(b"ctx", ctx);
     Ok(transcript.digest().to_vec())
 }

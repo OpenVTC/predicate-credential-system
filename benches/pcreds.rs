@@ -22,9 +22,9 @@
 
 use std::hint::black_box;
 
-use ark_bls12_381::{Bls12_381, G1Projective};
 use ark_serialize::CanonicalSerialize;
 use criterion::{BatchSize, Criterion};
+use predicate_credential_system::curve::{Bls12_381, G1Projective};
 use predicate_credential_system::{
     hash::bls12_381::G1Hasher,
     kiprf::{DDH, DY, ProtocolTag},

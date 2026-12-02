@@ -131,11 +131,13 @@
 //!
 //! # Side channels
 //!
-//! Performance comes first. The ring arithmetic of `ntru-trapdoor` uses masks (the inverse
-//! reveals only whether an element is a unit), message comparisons and credential equality are
-//! constant time, and the secret intermediates of `PrepareIssue`, `BlindIssue` and `Verify` are
-//! wiped. The rejection loops of [`Ternary::sample`] and of `SampPre`, `SampPre`'s floating-point
-//! arithmetic and `TrapGen` run in variable time (the module docs of [`crate::lattice`]).
+//! Not constant time (the module docs of [`crate::lattice`]). The ring arithmetic of
+//! `ntru-trapdoor` uses masks (the inverse reveals only whether an element is a unit), `Verify`
+//! reduces the preimage modulo $`q`$ by masks rather than by a division, comparisons of secrets
+//! and credential equality are constant time (`subtle`), and the secret intermediates of
+//! `PrepareIssue`, `BlindIssue` and `Verify` are wiped. The rejection loops of
+//! [`Ternary::sample`] and of `SampPre`, `SampPre`'s floating-point arithmetic and `TrapGen` run in
+//! variable time.
 //!
 //! # Example
 //!
@@ -170,20 +172,26 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use crate::wipe::Secret;
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
     Write,
 };
 use ark_std::rand::{CryptoRng, RngCore};
 use ntru_trapdoor::{
-    ExpandedKey, Preimage, PreparedRqPoly, PublicKey, RqPoly, SecretKey, samp_pre, trapgen,
+    ExpandedKey, Preimage, PreparedRqPoly, PublicKey, RqPoly, SecretKey, samp_pre, trapgen_expanded,
 };
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+#[cfg(feature = "constant-time")]
+use side_channel_toolkit::dit::DitGuard;
+use subtle::{Choice, ConstantTimeEq};
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     error::Error,
     lattice::{
-        D, ELL_R, Q_MAX, Rq, S_BOUND, Ternary, fresh_seed, ntru_error,
+        D, ELL_R, Q, Q_MAX, Rq, S_BOUND, Ternary, fresh_seed, ntru_error,
         ring::{NTRU, pack_signed, unpack_signed},
         xof::pp_element,
     },
@@ -221,16 +229,44 @@ fn is_short(x: &Ternary) -> bool {
 /// Whether `x` is the unit element $`1`$, without an early exit.
 fn is_one(x: &Rq) -> bool {
     let c = x.coeffs();
-    c.len() == D
-        && c.iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &v)| acc | (v ^ u32::from(i == 0)))
-            == 0
+    let one = c.iter().enumerate().fold(Choice::from(1), |acc, (i, &v)| {
+        acc & v.ct_eq(&u32::from(i == 0))
+    });
+    (c.len() == D) & bool::from(one)
 }
 
-/// `p · x` for a prepared public operand `p` (four NTTs instead of six).
+/// The residues modulo $`q`$ of a half of a preimage (any `i32`), in a buffer wiped on drop, by a
+/// Barrett reduction with masks. `RqPoly::from_i32` of `ntru-trapdoor` 0.1.3 reduces with
+/// `rem_euclid` by a modulus known only at run time, a division whose time depends on its
+/// operands on many processors, and the preimage is the holder's secret.
+fn residues(s: &[i32]) -> Secret<Vec<u32>> {
+    const QW: u64 = Q as u64;
+    // floor((2^64 - 1) / q): the quotient below is floor(|x| / q) or one less, so r < 2q.
+    const M: u64 = u64::MAX / QW;
+    Secret::new(
+        s.iter()
+            .map(|&x| {
+                let a = u64::from(x.unsigned_abs());
+                let r = a - (((u128::from(a) * u128::from(M)) >> 64) as u64) * QW;
+                // r - q where that is not negative.
+                let t = r.wrapping_sub(QW);
+                let below = ((t as i64) >> 63) as u64;
+                let r = ((r & below) | (t & !below)) as u32;
+                // (q - r) mod q for x < 0: 0 - r, plus q where that is negative.
+                let d = 0u32.wrapping_sub(r);
+                let nr = d.wrapping_add(Q & ((d as i32) >> 31) as u32);
+                let negative = (x >> 31) as u32;
+                (r & !negative) | (nr & negative)
+            })
+            .collect(),
+    )
+}
+
+/// `p · x` for a prepared public operand `p` and a ternary `x` (`usk`, the columns of `x_0`):
+/// `PreparedRqPoly::mul_ternary`, which computes the product modulo one NTT prime (two NTTs
+/// instead of four, the same result as `mul`, which it falls back to for a non-ternary `x`).
 fn times(p: &PreparedRqPoly, x: &Rq) -> Rq {
-    Rq::from_poly(p.mul(x.poly()))
+    Rq::from_poly(p.mul_ternary(x.poly()))
 }
 
 /// The credential base `Σ-vSIS` (marker type; the algorithms of the box are its associated
@@ -327,10 +363,10 @@ impl VSISParams {
         if !is_short(usk) || !x0.iter().all(is_short) {
             return None;
         }
-        let mut c = Zeroizing::new(times(&self.prepared.b_u, &Zeroizing::new(usk.to_rq())));
+        let mut c = Secret::new(times(&self.prepared.b_u, &Secret::new(usk.to_rq())));
         for (b, x) in self.prepared.b_r.iter().zip(x0) {
-            let term = Zeroizing::new(times(b, &Zeroizing::new(x.to_rq())));
-            c = Zeroizing::new(c.add(&term));
+            let term = Secret::new(times(b, &Secret::new(x.to_rq())));
+            c = Secret::new(c.add(&term));
         }
         Some(core::mem::replace(&mut *c, Rq::zero()))
     }
@@ -344,12 +380,12 @@ impl VSISParams {
     fn sample_x1<R: RngCore + CryptoRng + ?Sized>(
         &self,
         rng: &mut R,
-    ) -> Result<(Ternary, Zeroizing<Rq>), Error> {
+    ) -> Result<(Ternary, Secret<Rq>), Error> {
         for _ in 0..X1_ATTEMPTS {
             let x1 = Ternary::sample(rng);
-            let g = Zeroizing::new(self.v.sub(&Zeroizing::new(x1.to_rq())));
+            let g = Secret::new(self.v.sub(&Secret::new(x1.to_rq())));
             if let Some(y) = g.inverse() {
-                return Ok((x1, Zeroizing::new(y)));
+                return Ok((x1, Secret::new(y)));
             }
         }
         Err(Error::LatticeBackend(format!(
@@ -367,13 +403,13 @@ impl VSISParams {
         usk: &Ternary,
         x0: &[Ternary; ELL_R],
         s: &Preimage,
-    ) -> Option<Zeroizing<Rq>> {
-        let s0 = Zeroizing::new(RqPoly::from_i32(&NTRU, &s.s0).ok()?);
-        let s1 = Zeroizing::new(RqPoly::from_i32(&NTRU, &s.s1).ok()?);
-        let h_s1 = Zeroizing::new(vk.pk.h_prepared().mul(&s1));
-        let a_s = Zeroizing::new(Rq::from_poly(s0.add(&h_s1)));
-        let c = Zeroizing::new(self.commitment(usk, x0)?);
-        Some(Zeroizing::new(a_s.sub(&c)))
+    ) -> Option<Secret<Rq>> {
+        let s0 = Secret::new(RqPoly::from_coeffs(&NTRU, &residues(&s.s0)).ok()?);
+        let s1 = Secret::new(RqPoly::from_coeffs(&NTRU, &residues(&s.s1)).ok()?);
+        let h_s1 = Secret::new(vk.pk.h_prepared().mul(&s1));
+        let a_s = Secret::new(Rq::from_poly(s0.add(&h_s1)));
+        let c = Secret::new(self.commitment(usk, x0)?);
+        Some(Secret::new(a_s.sub(&c)))
     }
 }
 
@@ -463,6 +499,17 @@ pub struct VSISSigningKey {
 impl VSISSigningKey {
     /// Bytes of the encoding: the trapdoor and the 8-byte count.
     pub const BYTES: usize = SECRET_KEY_BYTES + 8;
+
+    /// The encoding of the key ([`Self::BYTES`] bytes) in a buffer wiped on drop. This inherent
+    /// method takes precedence over the blanket
+    /// [`WireFormat::to_bytes`](crate::serialization::WireFormat::to_bytes), which would return
+    /// the same bytes in a plain `Vec<u8>` that nobody wipes.
+    ///
+    /// # Errors
+    /// [`Error::Serialization`] if the encoding fails (it does not, in memory).
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        crate::pcreds::types::secret_bytes(self)
+    }
 
     /// The number of `SampPre` calls this key has answered, i.e. the number of units of the cap
     /// reserved so far.
@@ -570,7 +617,8 @@ impl VSISSigningKey {
         self.reserve_preimage()?;
         let seed = fresh_seed(rng);
         let s = samp_pre(&self.ek, t.poly(), &seed).map_err(ntru_error)?;
-        if self.is_short_preimage(t, &s) {
+        // the helper's check of its output: only the verdict is revealed
+        if side_channel_toolkit::ctgrind::declassify(self.is_short_preimage(t, &s)) {
             Ok(s)
         } else {
             Err(Error::LatticeBackend(
@@ -614,6 +662,7 @@ impl Zeroize for VSISSigningKey {
 }
 
 /// Both parts wipe themselves on drop (`ntru-trapdoor`).
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for VSISSigningKey {}
 
 impl fmt::Debug for VSISSigningKey {
@@ -660,7 +709,7 @@ impl CanonicalDeserialize for VSISSigningKey {
         _compress: Compress,
         _validate: Validate,
     ) -> Result<Self, SerializationError> {
-        let mut bytes = Zeroizing::new([0u8; Self::BYTES]);
+        let mut bytes = Secret::new([0u8; Self::BYTES]);
         reader.read_exact(&mut *bytes)?;
         let (trapdoor, count) = bytes.split_at(SECRET_KEY_BYTES);
         let mut le = [0u8; 8];
@@ -787,7 +836,18 @@ impl VSISTape {
     /// Bytes of the encoding.
     pub const BYTES: usize = ELL_R * Ternary::BYTES;
 
-    /// $`x_0 \gets \mathcal D_r`$: two uniform ternary elements.
+    /// The encoding of the tape ([`Self::BYTES`] bytes) in a buffer wiped on drop. This inherent
+    /// method takes precedence over the blanket
+    /// [`WireFormat::to_bytes`](crate::serialization::WireFormat::to_bytes), which would return
+    /// the same bytes in a plain `Vec<u8>` that nobody wipes.
+    ///
+    /// # Errors
+    /// [`Error::Serialization`] if the encoding fails (it does not, in memory).
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        crate::pcreds::types::secret_bytes(self)
+    }
+
+    /// $`x_0 \gets \mathcal D_r`$: [`ELL_R`] uniform ternary elements.
     pub fn sample<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Self {
         Self(core::array::from_fn(|_| Ternary::sample(rng)))
     }
@@ -831,6 +891,7 @@ impl Zeroize for VSISTape {
 }
 
 /// Its components wipe themselves on drop.
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for VSISTape {}
 
 impl fmt::Debug for VSISTape {
@@ -864,7 +925,7 @@ impl Valid for VSISTape {
 }
 
 impl CanonicalDeserialize for VSISTape {
-    /// Two canonical [`Ternary`], whatever `validate` says.
+    /// [`ELL_R`] canonical [`Ternary`], whatever `validate` says.
     fn deserialize_with_mode<R: Read>(
         mut reader: R,
         compress: Compress,
@@ -929,6 +990,17 @@ pub struct VSISPreCredential {
 impl VSISPreCredential {
     /// Bytes of the encoding: $`2 \cdot 2560 + 256`$.
     pub const BYTES: usize = 2 * S_HALF_BYTES + Ternary::BYTES;
+
+    /// The encoding of the pre-credential ([`Self::BYTES`] bytes) in a buffer wiped on drop. This
+    /// inherent method takes precedence over the blanket
+    /// [`WireFormat::to_bytes`](crate::serialization::WireFormat::to_bytes), which would return
+    /// the same bytes in a plain `Vec<u8>` that nobody wipes.
+    ///
+    /// # Errors
+    /// [`Error::Serialization`] if the encoding fails (it does not, in memory).
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        crate::pcreds::types::secret_bytes(self)
+    }
 
     /// $`(s, x_1)`$ from its parts. The vectors are wiped when the value is dropped, and on
     /// every error path.
@@ -997,19 +1069,11 @@ impl VSISPreCredential {
 }
 
 impl PartialEq for VSISPreCredential {
-    /// In constant time (no early exit on the first difference; the lengths are public).
+    /// In constant time (`subtle`, no early exit on the first difference, the lengths are
+    /// public).
     fn eq(&self, other: &Self) -> bool {
-        if self.s.s0.len() != other.s.s0.len() || self.s.s1.len() != other.s.s1.len() {
-            return false;
-        }
-        let diff = self
-            .s
-            .s0
-            .iter()
-            .zip(&other.s.s0)
-            .chain(self.s.s1.iter().zip(&other.s.s1))
-            .fold(0u32, |acc, (&a, &b)| acc | (a ^ b) as u32);
-        (diff == 0) & self.x1.ct_eq(&other.x1)
+        let s = self.s.s0.ct_eq(&other.s.s0) & self.s.s1.ct_eq(&other.s.s1);
+        bool::from(s) & self.x1.ct_eq(&other.x1)
     }
 }
 
@@ -1023,6 +1087,7 @@ impl Zeroize for VSISPreCredential {
 }
 
 /// Both parts wipe themselves on drop.
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for VSISPreCredential {}
 
 impl fmt::Debug for VSISPreCredential {
@@ -1042,7 +1107,7 @@ impl CanonicalSerialize for VSISPreCredential {
             return Err(SerializationError::InvalidData);
         }
         // Exact capacity: no reallocation leaves copies of the witness behind.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(Self::BYTES));
+        let mut bytes = Secret::new(Vec::with_capacity(Self::BYTES));
         pack_signed(&self.s.s0, S_BITS, &mut bytes)?;
         pack_signed(&self.s.s1, S_BITS, &mut bytes)?;
         bytes.extend_from_slice(&self.x1.to_bytes());
@@ -1074,7 +1139,7 @@ impl CanonicalDeserialize for VSISPreCredential {
         _compress: Compress,
         _validate: Validate,
     ) -> Result<Self, SerializationError> {
-        let mut bytes = Zeroizing::new([0u8; Self::BYTES]);
+        let mut bytes = Secret::new([0u8; Self::BYTES]);
         reader.read_exact(&mut *bytes)?;
         let (s_bytes, x1_bytes) = bytes.split_at(2 * S_HALF_BYTES);
         let (s0_bytes, s1_bytes) = s_bytes.split_at(S_HALF_BYTES);
@@ -1103,8 +1168,19 @@ pub struct VSISCredential {
 }
 
 impl VSISCredential {
-    /// Bytes of the encoding: $`5376 + 512`$.
+    /// Bytes of the encoding: $`5376 + 768`$.
     pub const BYTES: usize = VSISPreCredential::BYTES + VSISTape::BYTES;
+
+    /// The encoding of the credential ([`Self::BYTES`] bytes) in a buffer wiped on drop. This inherent
+    /// method takes precedence over the blanket
+    /// [`WireFormat::to_bytes`](crate::serialization::WireFormat::to_bytes), which would return
+    /// the same bytes in a plain `Vec<u8>` that nobody wipes.
+    ///
+    /// # Errors
+    /// [`Error::Serialization`] if the encoding fails (it does not, in memory).
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        crate::pcreds::types::secret_bytes(self)
+    }
 
     /// $`(s, x_1, x_0)`$ from a pre-credential and an issuance randomness; unchecked (that is
     /// [`VSIS::verify`]).
@@ -1157,6 +1233,7 @@ impl Zeroize for VSISCredential {
 }
 
 /// Both parts wipe themselves on drop.
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for VSISCredential {}
 
 impl fmt::Debug for VSISCredential {
@@ -1231,13 +1308,12 @@ impl VSIS {
     pub fn keygen<R: RngCore + CryptoRng + ?Sized>(
         rng: &mut R,
     ) -> (VSISVerificationKey, VSISSigningKey) {
+        #[cfg(feature = "constant-time")]
+        let _dit = DitGuard::new();
         for _ in 0..KEYGEN_ATTEMPTS {
             let seed = fresh_seed(rng);
-            let Ok((pk, sk)) = trapgen(&NTRU, &seed) else {
-                continue;
-            };
-            // Cannot fail for a key of TrapGen, which built and checked the same tree.
-            let Ok(ek) = ExpandedKey::new(&sk) else {
+            // TrapGen and the expanded key that its leaf check builds (built once).
+            let Ok((pk, sk, ek)) = trapgen_expanded(&NTRU, &seed) else {
                 continue;
             };
             let vk = VSISVerificationKey {
@@ -1274,7 +1350,18 @@ impl VSIS {
     /// prepared operands). The key does not enter.
     #[must_use]
     pub fn prepare_issue(pp: &VSISParams, usk: &Ternary, tape: &VSISTape) -> Option<Rq> {
-        pp.commitment(usk, tape.x0())
+        #[cfg(feature = "constant-time")]
+        let _dit = DitGuard::new();
+        let c = pp.commitment(usk, tape.x0());
+        // The request is a message of the protocol: public by design, though computed from
+        // secrets. For the Memcheck check, its value is marked public through its encoding.
+        #[cfg(feature = "ctgrind")]
+        let c = side_channel_toolkit::ctgrind::declassify(c.is_some()).then(|| {
+            let mut bytes = c.as_ref().map(Rq::to_bytes).unwrap_or_default();
+            side_channel_toolkit::ctgrind::public(&mut bytes[..]);
+            Rq::from_bytes(&bytes).expect("a request decodes")
+        });
+        c
     }
 
     /// `BlindIssue(sk, C)`:
@@ -1297,12 +1384,14 @@ impl VSIS {
         c: &Rq,
         rng: &mut R,
     ) -> Result<VSISPreCredential, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = DitGuard::new();
         sk.ensure_usable()?;
         if c.coeffs().len() != D {
             return Err(Error::InvalidIssuanceEncoding);
         }
         let (x1, y) = pp.sample_x1(rng)?;
-        let t = Zeroizing::new(y.add(c));
+        let t = Secret::new(y.add(c));
         let s = sk.preimage(&t, rng)?;
         Ok(VSISPreCredential { s, x1 })
     }
@@ -1319,6 +1408,8 @@ impl VSIS {
         pre: &VSISPreCredential,
         tape: &VSISTape,
     ) -> Result<VSISCredential, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = DitGuard::new();
         let cred = VSISCredential::from_parts(pre.clone(), tape.duplicate());
         if Self::verify(pp, vk, usk, &cred) {
             Ok(cred)
@@ -1339,16 +1430,22 @@ impl VSIS {
         usk: &Ternary,
         cred: &VSISCredential,
     ) -> bool {
+        #[cfg(feature = "constant-time")]
+        let _dit = DitGuard::new();
         // The norm conditions; "v - x_1 is invertible" is part of the product form.
         let norm = cred.pre.norm_sq();
-        if !is_short(usk) || !cred.is_well_formed() || norm == 0 || norm > S_BOUND {
+        // The holder's checks, all of them before the verdict, which alone is revealed.
+        if side_channel_toolkit::ctgrind::declassify(
+            !is_short(usk) | !cred.is_well_formed() | (norm == 0) | (norm > S_BOUND),
+        ) {
             return false;
         }
         let Some(residual) = pp.residual(vk, usk, cred.x0.x0(), &cred.pre.s) else {
             return false;
         };
-        let g = Zeroizing::new(pp.v.sub(&Zeroizing::new(cred.pre.x1.to_rq())));
-        is_one(&Zeroizing::new(residual.mul(&g)))
+        let g = Secret::new(pp.v.sub(&Secret::new(cred.pre.x1.to_rq())));
+        // the verdict, revealed by design
+        side_channel_toolkit::ctgrind::declassify(is_one(&Secret::new(residual.mul(&g))))
     }
 }
 
@@ -1356,7 +1453,7 @@ impl VSIS {
 mod tests {
     use std::thread;
 
-    use rand::{SeedableRng, rngs::StdRng};
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::{
@@ -1365,6 +1462,32 @@ mod tests {
     };
 
     const LABEL: &[u8] = b"PCS-VSIS-UNIT-TESTS";
+
+    /// `residues` is `rem_euclid` modulo q for every `i32` it can meet: the ends of the range,
+    /// multiples of q and their neighbours, and random values.
+    #[test]
+    fn residues_equal_rem_euclid() {
+        let q = i64::from(Q);
+        let mut xs: Vec<i32> = vec![0, 1, -1, i32::MAX, i32::MIN, i32::MIN + 1, i32::MAX - 1];
+        for k in [1i64, 2, 3, 1000, 2047] {
+            for d in [-1i64, 0, 1] {
+                for sign in [1i64, -1] {
+                    if let Ok(x) = i32::try_from(sign * (k * q + d)) {
+                        xs.push(x);
+                    }
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x5eed_0007);
+        for _ in 0..100_000 {
+            let r = rng.next_u32() as i32;
+            xs.extend([r, r >> 11, r >> 20]);
+        }
+        let got = residues(&xs);
+        for (&x, &r) in xs.iter().zip(got.iter()) {
+            assert_eq!(i64::from(r), i64::from(x).rem_euclid(q), "x {x}");
+        }
+    }
 
     struct Fixture {
         pp: VSISParams,
@@ -2089,11 +2212,15 @@ mod tests {
 
     #[test]
     fn secrets_are_redacted_and_wiped_and_wiped_values_are_refused() {
-        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<VSISSigningKey>();
-        assert_zeroize_on_drop::<VSISTape>();
-        assert_zeroize_on_drop::<VSISPreCredential>();
-        assert_zeroize_on_drop::<VSISCredential>();
+        // The marker of the wipe on drop, which only the feature `zeroize` gives.
+        #[cfg(feature = "zeroize")]
+        {
+            fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+            assert_zeroize_on_drop::<VSISSigningKey>();
+            assert_zeroize_on_drop::<VSISTape>();
+            assert_zeroize_on_drop::<VSISPreCredential>();
+            assert_zeroize_on_drop::<VSISCredential>();
+        }
 
         let mut fx = fixture(0x5151_0014);
         let (mut usk, tape) = message(&mut fx.rng);

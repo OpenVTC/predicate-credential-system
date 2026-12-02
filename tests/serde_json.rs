@@ -21,11 +21,8 @@ mod common;
 
 use core::fmt::Debug;
 
-use ark_bls12_381::{Fq, Fr, G1Affine};
-use ark_ec::AffineRepr;
-use ark_ff::{BigInteger, One, PrimeField};
-use ark_serialize::CanonicalSerialize;
 use common::{BBS, BaseTest, Bk, DDH, DY, Deployment, E, G1, PS, random_proof};
+use predicate_credential_system::curve::{G1Affine, Scalar as Fr, ScalarField};
 use predicate_credential_system::{
     Error,
     kiprf::ProtocolTag,
@@ -182,28 +179,29 @@ fn malformed_leaves(text: &str, bytes: &[u8]) -> Vec<(&'static str, Value)> {
 /// The canonical encoding of the identity of `G_1`, and 48-byte strings that are no valid
 /// compressed `G_1` element.
 fn malformed_g1() -> Vec<(&'static str, Vec<u8>)> {
+    // the abscissa k (a small integer), big-endian, under the compression flag
+    let compressed = |k: u64| {
+        let mut bytes = [0u8; 48];
+        bytes[40..].copy_from_slice(&k.to_be_bytes());
+        bytes[0] |= 0x80;
+        bytes
+    };
+    let decode =
+        |bytes: &[u8; 48]| Option::<G1Affine>::from(G1Affine::from_compressed_unchecked(bytes));
     let off_curve = (1u64..)
-        .map(Fq::from)
-        .find(|x| G1Affine::get_point_from_x_unchecked(*x, false).is_none())
+        .map(compressed)
+        .find(|bytes| decode(bytes).is_none())
         .expect("an abscissa off the curve");
-    let mut off_curve = off_curve.into_bigint().to_bytes_be();
-    off_curve[0] |= 0x80; // the compression flag
     let outside = (1u64..)
-        .filter_map(|x| G1Affine::get_point_from_x_unchecked(Fq::from(x), false))
-        .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        .map(compressed)
+        .find(|bytes| decode(bytes).is_some_and(|p| !bool::from(p.is_torsion_free())))
         .expect("a point outside the subgroup");
-    let mut uncompressed = Vec::new();
-    G1Affine::generator()
-        .serialize_uncompressed(&mut uncompressed)
-        .unwrap();
+    let uncompressed = G1Affine::generator().to_uncompressed();
     vec![
         ("all zero", vec![0; 48]),
         ("half an uncompressed point", uncompressed[..48].to_vec()),
-        ("an abscissa off the curve", off_curve),
-        (
-            "a point outside the prime-order subgroup",
-            outside.to_bytes().unwrap(),
-        ),
+        ("an abscissa off the curve", off_curve.to_vec()),
+        ("a point outside the prime-order subgroup", outside.to_vec()),
     ]
 }
 
@@ -670,7 +668,7 @@ fn strict<B: BaseTest, T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64) {
     }
     // non-canonical scalars in a proof leaf (n ‖ c ‖ z, big-endian scalars): c = r,
     // c = 2^256 − 1, z_1 = r
-    let modulus = Fr::MODULUS.to_bytes_be();
+    let modulus = Fr::modulus_be();
     for (at, bad) in [(8, &modulus[..]), (8, &[0xff; 32][..]), (40, &modulus[..])] {
         let t = patched_leaf(&att_tree, "proof", at, bad);
         assert!(
@@ -683,7 +681,7 @@ fn strict<B: BaseTest, T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64) {
     // proof with one response too few, whose JSON form (the self-describing encoding) decodes
     // and which has no compact encoding.
     let mut tampered = att.clone();
-    tampered.proof.challenge += Fr::one();
+    tampered.proof.challenge += Fr::ONE;
     let tampered: Attestation<Bk<B, T>> = parse(&round_trip(&tampered)).unwrap();
     assert_eq!(
         d.pcreds.check_attestation(&d.hvk, user.id(), &tampered),

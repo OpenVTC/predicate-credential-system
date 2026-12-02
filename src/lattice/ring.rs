@@ -18,13 +18,16 @@
 
 use core::fmt;
 
+use crate::wipe::Secret;
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
     Write,
 };
 use ark_std::rand::{CryptoRng, RngCore};
 use ntru_trapdoor::{Params, RqPoly};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{D, Q};
 use crate::error::Error;
@@ -106,6 +109,13 @@ impl Rq {
     #[must_use]
     pub fn coeffs(&self) -> &[u32] {
         self.0.coeffs()
+    }
+
+    /// Equality in constant time (`subtle`, no early exit on the first difference). `==` stops
+    /// at the first difference.
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(subtle::ConstantTimeEq::ct_eq(self.coeffs(), other.coeffs()))
     }
 
     /// The centred representatives, in $`(-q/2, q/2]`$.
@@ -308,11 +318,12 @@ impl Ternary {
     pub fn sample<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Self {
         // Exact capacity: no reallocation leaves copies behind.
         let mut c = Vec::with_capacity(D);
-        let mut buf = Zeroizing::new([0u8; 64]);
+        let mut buf = Secret::new([0u8; 64]);
         'fill: loop {
             rng.fill_bytes(&mut *buf);
             for &byte in buf.iter() {
-                if byte >= 243 {
+                // A byte's rejection: independent of the accepted values (Memcheck check).
+                if side_channel_toolkit::ctgrind::declassify(byte >= 243) {
                     continue;
                 }
                 let mut x = byte;
@@ -361,7 +372,7 @@ impl Ternary {
     /// wiped polynomial before it gets here).
     #[must_use]
     pub fn to_rq(&self) -> Rq {
-        let mut c: Zeroizing<Vec<u32>> = Zeroizing::new(
+        let mut c: Secret<Vec<u32>> = Secret::new(
             self.0
                 .iter()
                 .map(|&x| {
@@ -380,18 +391,14 @@ impl Ternary {
         Rq(in_pcs_ring(RqPoly::from_coeffs(&NTRU, c)))
     }
 
-    /// Equality in constant time (no early exit on the first difference).
+    /// Equality in constant time (`subtle`, no early exit on the first difference, the lengths
+    /// are public).
     #[must_use]
     pub fn ct_eq(&self, other: &Self) -> bool {
-        if self.0.len() != other.0.len() {
-            return false;
-        }
-        let diff = self
-            .0
-            .iter()
-            .zip(other.0.iter())
-            .fold(0u8, |acc, (&a, &b)| acc | (a ^ b) as u8);
-        diff == 0
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.0.as_slice(),
+            other.0.as_slice(),
+        ))
     }
 
     /// The canonical encoding ([`Self::BYTES`] bytes) in a buffer that is wiped on drop:
@@ -437,7 +444,8 @@ impl Ternary {
             }
         }
         let value = Self(c);
-        if bad == 0 {
+        // only the verdict of the decoding is revealed
+        if side_channel_toolkit::ctgrind::declassify(bad == 0) {
             Ok(value)
         } else {
             Err(Error::Serialization(
@@ -467,10 +475,13 @@ impl Zeroize for Ternary {
 
 impl Drop for Ternary {
     fn drop(&mut self) {
-        self.zeroize();
+        if crate::wipe::ENABLED {
+            self.zeroize();
+        }
     }
 }
 
+#[cfg(feature = "zeroize")]
 impl ZeroizeOnDrop for Ternary {}
 
 impl fmt::Debug for Ternary {
@@ -514,7 +525,7 @@ impl CanonicalDeserialize for Ternary {
         _compress: Compress,
         _validate: Validate,
     ) -> Result<Self, SerializationError> {
-        let mut bytes = Zeroizing::new([0u8; Self::BYTES]);
+        let mut bytes = Secret::new([0u8; Self::BYTES]);
         reader.read_exact(&mut *bytes)?;
         Self::from_bytes(&*bytes).map_err(|_| SerializationError::InvalidData)
     }
@@ -540,7 +551,12 @@ pub(crate) fn pack_signed(
 ) -> Result<(), SerializationError> {
     assert!((2..=32).contains(&w), "pack_signed: width {w}");
     let limit = 1i64 << (w - 1);
-    if values.iter().any(|&v| i64::from(v).abs() >= limit) {
+    // over every value, the verdict alone revealed (the values may be secret, a credential's)
+    if side_channel_toolkit::ctgrind::declassify(
+        values
+            .iter()
+            .fold(false, |a, &v| a | (i64::from(v).abs() >= limit)),
+    ) {
         return Err(SerializationError::InvalidData);
     }
     let mask = (1u64 << w) - 1;
@@ -573,14 +589,14 @@ pub(crate) fn unpack_signed(
     bytes: &[u8],
     n: usize,
     w: u32,
-) -> Result<Zeroizing<Vec<i32>>, SerializationError> {
+) -> Result<Secret<Vec<i32>>, SerializationError> {
     assert!((2..=32).contains(&w), "unpack_signed: width {w}");
     if bytes.len() != (n * w as usize).div_ceil(8) {
         return Err(SerializationError::InvalidData);
     }
     let mask = (1u64 << w) - 1;
     let sign = 1u64 << (w - 1);
-    let mut out = Zeroizing::new(Vec::with_capacity(n));
+    let mut out = Secret::new(Vec::with_capacity(n));
     let mut acc = 0u64;
     let mut bits = 0u32;
     let mut bad = false;
@@ -601,7 +617,8 @@ pub(crate) fn unpack_signed(
     }
     bad |= acc != 0 || src.next().is_some();
     acc.zeroize();
-    if bad {
+    // only the verdict of the decoding is revealed
+    if side_channel_toolkit::ctgrind::declassify(bad) {
         Err(SerializationError::InvalidData)
     } else {
         Ok(out)

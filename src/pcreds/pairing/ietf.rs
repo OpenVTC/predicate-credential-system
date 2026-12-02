@@ -45,8 +45,8 @@
 //! which verification does not see.
 //!
 //! The byte encodings agree except for the endianness of scalars: compressed `G_1` / `G_2`
-//! points are the same 48 / 96 bytes (ZCash format) in arkworks and in `bls12_381_plus`, while
-//! scalars are big-endian (`I2OSP`) in IETF BBS and little-endian in arkworks. The
+//! points are the same 48 / 96 bytes (ZCash format) in IETF BBS and in this crate, while
+//! scalars are big-endian (`I2OSP`) in IETF BBS and little-endian in this crate's wire format. The
 //! `to_ietf_bytes` / `from_ietf_bytes` methods below are that bridge; the two stacks share no
 //! type. `ρ` is not part of an IETF signature (it is message 2, or the prover's
 //! `secret_prover_blind`), so [`BBSCredential::from_ietf_bytes`] takes it separately.
@@ -134,18 +134,18 @@
 //! vendored by `affinidi-bbs` 0.3.3 (unit tests below); `tests/bbs_ietf_interop.rs` runs the
 //! bridges against `affinidi-bbs` 0.3.3.
 
-use ark_bls12_381::{Bls12_381, Fr, G1Affine, G1Projective, G2Affine, g1};
-use ark_ec::{
-    AffineRepr, CurveGroup, PrimeGroup,
-    hashing::{HashToCurve, curve_maps::wb::WBMap, map_to_curve_hasher::MapToCurveBasedHasher},
-};
-use ark_ff::{BigInt, PrimeField, Zero, field_hashers::DefaultFieldHasher};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use crate::wipe::Secret;
+use ark_serialize::SerializationError;
+use ff::Field as _;
+use hash2curve::ExpandMsgXmd;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::base::{BBSCredential, BBSParams, BBSSigningKey, BBSVerificationKey, is_valid};
-use crate::error::Error;
+use crate::{
+    curve::{Bls12_381, G1Affine, G1Projective, G2Affine, G2Projective, PrimeGroup, Scalar as Fr},
+    error::Error,
+};
 
 /// The identifier of the ciphersuite BLS12-381-SHA-256 of IETF BBS.
 pub const CIPHERSUITE_ID: &[u8] = b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_";
@@ -209,9 +209,9 @@ impl Interface {
 
 /// `expand_message_xmd` of RFC 9380 §5.3.1 with SHA-256.
 ///
-/// Implementation note: arkworks' expander is not used for scalars, because its padding
-/// differs from the RFC when the output is not a base-field element (module [`crate::hash`],
-/// "Hash to field").
+/// Implementation note: written out here (rather than taken from `hash2curve`) so that its
+/// buffers are wiped and its errors are this crate's. The hash to `G_1` uses the expander of
+/// `bls12_381_plus`, and the RFC vectors pin both.
 ///
 /// # Errors
 /// [`Error::LengthMismatch`] if `dst` is longer than 255 bytes, more than 255 blocks of 32 bytes
@@ -246,8 +246,7 @@ pub fn expand_message_xmd(msg: &[u8], dst: &[u8], len: usize) -> Result<Vec<u8>,
     out.extend_from_slice(&bi);
     for i in 2..=ell_u8 {
         // b_i = H((b_0 XOR b_{i-1}) ‖ i ‖ DST')
-        let xored: Zeroizing<Vec<u8>> =
-            Zeroizing::new(b0.iter().zip(&bi).map(|(a, b)| a ^ b).collect());
+        let xored: Secret<Vec<u8>> = Secret::new(b0.iter().zip(&bi).map(|(a, b)| a ^ b).collect());
         bi = block(&[&xored, &[i]]);
         out.extend_from_slice(&bi);
     }
@@ -261,8 +260,10 @@ pub fn expand_message_xmd(msg: &[u8], dst: &[u8], len: usize) -> Result<Vec<u8>,
 /// # Errors
 /// As [`expand_message_xmd`].
 pub fn hash_to_scalar(msg: &[u8], dst: &[u8]) -> Result<Fr, Error> {
-    let uniform = Zeroizing::new(expand_message_xmd(msg, dst, EXPAND_LEN)?);
-    Ok(Fr::from_be_bytes_mod_order(&uniform))
+    let uniform = Secret::new(expand_message_xmd(msg, dst, EXPAND_LEN)?);
+    let mut okm = Secret::new([0u8; EXPAND_LEN]);
+    okm.copy_from_slice(&uniform);
+    Ok(Fr::from_okm(&okm))
 }
 
 /// The scalar that IETF BBS signs for the byte string `message` in the given interface
@@ -277,12 +278,21 @@ pub fn message_to_scalar(interface: Interface, message: &[u8]) -> Result<Fr, Err
 }
 
 /// `hash_to_curve_g1` of the suite `BLS12381G1_XMD:SHA-256_SSWU_RO_` of RFC 9380 under the tag
-/// `dst` (for a base-field output, arkworks' expander is the RFC's).
+/// `dst`, as `bls12_381_plus` implements it.
+///
+/// # Errors
+/// [`Error::LengthMismatch`] for an empty `dst`, which the suite refuses (the tags of this
+/// module never are).
 fn hash_to_curve_g1(msg: &[u8], dst: &[u8]) -> Result<G1Projective, Error> {
-    type Suite =
-        MapToCurveBasedHasher<G1Projective, DefaultFieldHasher<Sha256, 128>, WBMap<g1::Config>>;
-    let suite = <Suite as HashToCurve<G1Projective>>::new(dst)?;
-    Ok(suite.hash(msg)?.into())
+    if dst.is_empty() {
+        return Err(Error::LengthMismatch {
+            expected: 1,
+            actual: 0,
+        });
+    }
+    Ok(G1Projective::hash::<ExpandMsgXmd<sha2_0_11::Sha256>>(
+        msg, dst,
+    ))
 }
 
 /// The generator derivation of the drafts with an explicit seed and tags: `v_0 =
@@ -310,7 +320,7 @@ fn hash_to_generators(
 /// ([`Interface::blind_generators_api_id`]).
 ///
 /// # Errors
-/// As [`expand_message_xmd`]; [`Error::HashToCurve`] if the suite fails.
+/// As [`expand_message_xmd`].
 pub fn create_generators(count: usize, api_id: &[u8]) -> Result<Vec<G1Projective>, Error> {
     hash_to_generators(
         count,
@@ -325,7 +335,7 @@ pub fn create_generators(count: usize, api_id: &[u8]) -> Result<Vec<G1Projective
 /// # Errors
 /// Never in practice: the constant is a valid point (pinned by a unit test).
 pub fn p1() -> Result<G1Projective, Error> {
-    Ok(G1Affine::deserialize_compressed(&P1[..])?.into())
+    G1Projective::read_encoded(&P1).ok_or_else(|| SerializationError::InvalidData.into())
 }
 
 /// `calculate_domain(PK, Q_1, (G_1, …, G_L), header, api_id)`: `hash_to_scalar` of
@@ -344,7 +354,7 @@ pub fn calculate_domain(
     let mut data = vk.to_ietf_bytes()?.to_vec();
     data.extend_from_slice(&(generators.len() as u64).to_be_bytes());
     for point in core::iter::once(q1).chain(generators) {
-        point.into_affine().serialize_compressed(&mut data)?;
+        point.write_encoded(&mut data);
     }
     data.extend_from_slice(api_id);
     data.extend_from_slice(&(header.len() as u64).to_be_bytes());
@@ -365,28 +375,15 @@ pub fn scalar_from_be_bytes(bytes: &[u8]) -> Result<Fr, Error> {
             actual: bytes.len(),
         });
     };
-    // Little-endian limbs, the most significant one first in the big-endian bytes.
-    let mut limbs = BigInt::<4>::default();
-    for (limb, word) in limbs.0.iter_mut().rev().zip(bytes.as_chunks::<8>().0) {
-        *limb = u64::from_be_bytes(*word);
-    }
-    let scalar = Fr::from_bigint(limbs);
-    limbs.zeroize();
-    scalar.ok_or_else(|| Error::Serialization("the scalar is not reduced modulo r".into()))
+    Option::<Fr>::from(Fr::from_be_bytes(bytes))
+        .ok_or_else(|| Error::Serialization("the scalar is not reduced modulo r".into()))
 }
 
-/// Writes `I2OSP(x, 32)` into `out`; the intermediate integer is wiped.
+/// Writes `I2OSP(x, 32)` into `out` and wipes the intermediate copy.
 fn write_be(scalar: &Fr, out: &mut [u8; SCALAR_LEN]) {
-    let mut limbs = scalar.into_bigint();
-    for (word, limb) in out
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(limbs.0.iter().rev())
-    {
-        *word = limb.to_be_bytes();
-    }
-    limbs.zeroize();
+    let mut be = scalar.to_be_bytes();
+    out.copy_from_slice(&be);
+    be.zeroize();
 }
 
 /// A field element as an IETF scalar (`I2OSP(x, 32)`, big-endian).
@@ -424,7 +421,7 @@ impl BBSParams<Bls12_381> {
         if !is_valid(vk) {
             return Err(Error::InvalidGroupElement("hvk"));
         }
-        if vk.0.is_zero() {
+        if bool::from(vk.0.is_identity()) {
             return Err(Error::InvalidKey);
         }
         let api_id = interface.api_id();
@@ -451,7 +448,10 @@ impl BBSParams<Bls12_381> {
             hu,
             hr,
         };
-        if pp.h0.is_zero() || pp.hu.is_zero() || pp.hr.is_zero() {
+        if [pp.h0, pp.hu, pp.hr]
+            .iter()
+            .any(|g| bool::from(g.is_identity()))
+        {
             return Err(Error::DegenerateInput("BBS generators"));
         }
         Ok(pp)
@@ -462,11 +462,9 @@ impl BBSVerificationKey<Bls12_381> {
     /// The key as an IETF public key: the 96 bytes of the compressed `G_2` point.
     ///
     /// # Errors
-    /// [`Error::Serialization`] if the point cannot be encoded.
+    /// None: every point has an encoding. The `Result` keeps the interface of earlier versions.
     pub fn to_ietf_bytes(&self) -> Result<[u8; G2_LEN], Error> {
-        let mut out = [0u8; G2_LEN];
-        self.0.into_affine().serialize_compressed(&mut out[..])?;
-        Ok(out)
+        Ok(G2Affine::from(self.0).to_compressed())
     }
 
     /// An IETF public key as a verification key, validated (on the curve, in the subgroup) and
@@ -482,11 +480,12 @@ impl BBSVerificationKey<Bls12_381> {
                 actual: bytes.len(),
             });
         }
-        let point = G2Affine::deserialize_compressed(bytes)?;
-        if point.is_zero() {
+        let point = G2Projective::read_encoded(bytes)
+            .ok_or(Error::from(SerializationError::InvalidData))?;
+        if bool::from(point.is_identity()) {
             return Err(Error::InvalidKey);
         }
-        Ok(Self(point.into()))
+        Ok(Self(point))
     }
 }
 
@@ -506,7 +505,7 @@ impl BBSSigningKey<Bls12_381> {
     /// secret key.
     pub fn from_ietf_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut x = scalar_from_be_bytes(bytes)?;
-        if x.is_zero() {
+        if bool::from(x.is_zero()) {
             return Err(Error::InvalidKey);
         }
         let key = Self(x);
@@ -517,7 +516,7 @@ impl BBSSigningKey<Bls12_381> {
     /// The verification key `X̃ = g̃^x` (IETF `SkToPk`, with `BP_2 = g̃`).
     #[must_use]
     pub fn verification_key(&self) -> BBSVerificationKey<Bls12_381> {
-        BBSVerificationKey(<Bls12_381 as ark_ec::pairing::Pairing>::G2::generator() * self.0)
+        BBSVerificationKey(G2Projective::GENERATOR * self.0)
     }
 }
 
@@ -526,12 +525,10 @@ impl BBSCredential<Bls12_381> {
     /// (48 bytes) followed by `I2OSP(e, 32)`. The certified `ρ` is not part of it.
     ///
     /// # Errors
-    /// [`Error::Serialization`] if the point cannot be encoded.
+    /// None: every point has an encoding. The `Result` keeps the interface of earlier versions.
     pub fn to_ietf_bytes(&self) -> Result<[u8; SIGNATURE_LEN], Error> {
         let mut out = [0u8; SIGNATURE_LEN];
-        self.a
-            .into_affine()
-            .serialize_compressed(&mut out[..G1_LEN])?;
+        out[..G1_LEN].copy_from_slice(&G1Affine::from(self.a).to_compressed());
         let mut e = [0u8; SCALAR_LEN];
         write_be(&self.e, &mut e);
         out[G1_LEN..].copy_from_slice(&e);
@@ -556,7 +553,7 @@ impl BBSCredential<Bls12_381> {
         }
         let (a, e) = signature.split_at(G1_LEN);
         Ok(Self {
-            a: G1Affine::deserialize_compressed(a)?.into(),
+            a: G1Projective::read_encoded(a).ok_or(Error::from(SerializationError::InvalidData))?,
             e: scalar_from_be_bytes(e)?,
             rho: *rho,
         })
@@ -565,18 +562,17 @@ impl BBSCredential<Bls12_381> {
 
 #[cfg(test)]
 mod tests {
-    use ark_ec::pairing::Pairing;
-    use ark_ff::{BigInteger, UniformRand};
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::{
+        curve::ScalarField,
         hash::bls12_381::G1Hasher,
         pcreds::pairing::{BBS, Base, pairing_product_is_identity},
     };
 
     type Bbs = BBS<G1Hasher>;
-    type G2 = <Bls12_381 as Pairing>::G2;
+    type G2 = G2Projective;
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -586,9 +582,7 @@ mod tests {
     }
 
     fn compressed(point: &G1Projective) -> Vec<u8> {
-        let mut out = Vec::new();
-        point.into_affine().serialize_compressed(&mut out).unwrap();
-        out
+        point.encoded()
     }
 
     /// `e(A, X̃ g̃^e) = e(B, g̃)`, the equation of IETF `Verify` and of `Verify` of `Σ-BBS`.
@@ -597,7 +591,7 @@ mod tests {
         signature: &BBSCredential<Bls12_381>,
         b: &G1Projective,
     ) -> bool {
-        let g2 = G2::generator();
+        let g2 = G2::GENERATOR;
         pairing_product_is_identity::<Bls12_381>(&[
             (signature.a, vk.0 + g2 * signature.e),
             (-*b, g2),
@@ -679,7 +673,7 @@ mod tests {
                 "8339b285a4acd89dec7777c09543a43e3cc60684b0a6f8ab335da4825c96e1463e28f8c5f4fd0641d19c\
                  ec5920d3a8ff4bedb6c9691454597bbd298288abed3632078557b2ace7d44caed846e1a0a1e8",
             ),
-            &Fr::zero(),
+            &Fr::ZERO,
         )
         .unwrap();
         assert!(signs(&vk, &signature, &b));
@@ -801,12 +795,17 @@ mod tests {
         assert!(!verify(Interface::Core, &nym_secret, &cred));
     }
 
-    /// A point on the twist that is not in the prime-order subgroup `G_2`.
+    /// A point on the twist that is not in the prime-order subgroup `G_2`: the first abscissa
+    /// `x = x_0 ∈ F_q` (`x_1 = 0`) of such a point, decoded without the subgroup check.
     fn outside_g2() -> G2Affine {
         (1u64..)
             .find_map(|x| {
-                G2Affine::get_point_from_x_unchecked(ark_bls12_381::Fq2::from(x), true)
-                    .filter(|point| !point.is_in_correct_subgroup_assuming_on_curve())
+                let mut bytes = [0u8; G2_LEN];
+                // x_1 ‖ x_0, big-endian, with the compression flag in the first byte
+                bytes[G2_LEN - 8..].copy_from_slice(&x.to_be_bytes());
+                bytes[0] |= 0x80;
+                Option::<G2Affine>::from(G2Affine::from_compressed_unchecked(&bytes))
+                    .filter(|point| !bool::from(point.is_torsion_free()))
             })
             .unwrap()
     }
@@ -814,7 +813,7 @@ mod tests {
     #[test]
     fn parameters_depend_on_interface_key_and_header() {
         let mut rng = StdRng::seed_from_u64(0x1e7f_0001);
-        let mut key = || BBSSigningKey::<Bls12_381>(Fr::rand(&mut rng)).verification_key();
+        let mut key = || BBSSigningKey::<Bls12_381>(Fr::uniform(&mut rng)).verification_key();
         let (vk, other) = (key(), key());
         let interfaces = [Interface::Core, Interface::Blind, Interface::BlindPseudonym];
         let ietf = |interface, vk: &BBSVerificationKey<Bls12_381>, header: &[u8]| {
@@ -843,7 +842,11 @@ mod tests {
         }
         // the identity is not an IETF key, and a point outside G_2 is no key at all
         assert_eq!(
-            BBSParams::ietf(Interface::Core, &BBSVerificationKey(G2::zero()), b"header"),
+            BBSParams::ietf(
+                Interface::Core,
+                &BBSVerificationKey(G2::IDENTITY),
+                b"header"
+            ),
             Err(Error::InvalidKey)
         );
         assert_eq!(
@@ -859,10 +862,9 @@ mod tests {
     #[test]
     fn byte_bridges_round_trip_and_are_strict() {
         let mut rng = StdRng::seed_from_u64(0x1e7f_0002);
-        // scalars: big-endian, canonical; arkworks' little-endian encoding reversed
-        let x = Fr::rand(&mut rng);
-        let mut le = Vec::new();
-        x.serialize_compressed(&mut le).unwrap();
+        // scalars: big-endian and canonical, the little-endian wire encoding reversed
+        let x = Fr::uniform(&mut rng);
+        let mut le = x.to_le_vec();
         le.reverse();
         assert_eq!(scalar_to_be_bytes(&x).to_vec(), le);
         assert_eq!(scalar_from_be_bytes(&scalar_to_be_bytes(&x)).unwrap(), x);
@@ -874,7 +876,7 @@ mod tests {
             scalar_from_be_bytes(&scalar_to_be_bytes(&minus_one)).unwrap(),
             minus_one
         );
-        let modulus = Fr::MODULUS.to_bytes_be();
+        let modulus = Fr::modulus_be();
         assert!(matches!(
             scalar_from_be_bytes(&modulus),
             Err(Error::Serialization(_))
@@ -889,7 +891,7 @@ mod tests {
         );
 
         // signing keys; SkToPk agrees with the base's key check
-        let sk = BBSSigningKey::<Bls12_381>(Fr::rand(&mut rng));
+        let sk = BBSSigningKey::<Bls12_381>(Fr::uniform(&mut rng));
         let vk = sk.verification_key();
         let pp = BBSParams::ietf(Interface::Core, &vk, b"header").unwrap();
         assert!(<Bbs as Base<Bls12_381>>::key_pair_matches(&pp, &vk, &sk));
@@ -906,13 +908,12 @@ mod tests {
             vk
         );
         assert!(BBSVerificationKey::<Bls12_381>::from_ietf_bytes(&[0u8; 95]).is_err());
-        let identity = BBSVerificationKey::<Bls12_381>(G2::zero());
+        let identity = BBSVerificationKey::<Bls12_381>(G2::IDENTITY);
         assert_eq!(
             BBSVerificationKey::<Bls12_381>::from_ietf_bytes(&identity.to_ietf_bytes().unwrap()),
             Err(Error::InvalidKey)
         );
-        let mut outside = [0u8; G2_LEN];
-        outside_g2().serialize_compressed(&mut outside[..]).unwrap();
+        let outside = outside_g2().to_compressed();
         assert!(matches!(
             BBSVerificationKey::<Bls12_381>::from_ietf_bytes(&outside),
             Err(Error::Serialization(_))
@@ -920,7 +921,7 @@ mod tests {
 
         // a credential: (A, e) cross as the 80 bytes of an IETF signature, ρ separately
         let cred = BBSCredential::<Bls12_381> {
-            a: G1Projective::generator() * Fr::from(7u64),
+            a: G1Projective::GENERATOR * Fr::from(7u64),
             e: Fr::from(9u64),
             rho: Fr::from(11u64),
         };

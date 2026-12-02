@@ -23,23 +23,26 @@
 use core::fmt;
 use core::ops::Deref;
 
-use ark_ff::{Field, PrimeField};
-use ark_std::rand::{CryptoRng, RngCore};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use ff::Field as _;
+use rand_core::{CryptoRng, RngCore};
+use zeroize::Zeroize;
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
 
 use super::relation::LinearRelation;
-use crate::{error::Error, sample::random_scalar};
+use crate::{curve::ScalarField, error::Error, sample::random_scalar};
 
 /// The prover's secret state `st` between its two moves: the mask vector `r`.
 ///
 /// Wiped on drop, not `Clone`, and consumed by [`respond`]: answering two challenges with the
 /// same masks reveals the witness (that is exactly what [`extract`] does).
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct ProverState<F: PrimeField> {
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
+pub struct ProverState<F: ScalarField> {
     masks: Vec<F>,
 }
 
-impl<F: PrimeField> fmt::Debug for ProverState<F> {
+impl<F: ScalarField> fmt::Debug for ProverState<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProverState(<redacted>)")
     }
@@ -56,12 +59,13 @@ impl<F: PrimeField> fmt::Debug for ProverState<F> {
 /// it copies the scalars into a fresh buffer and wipes the old one before releasing it. Sizing
 /// the witness up front ([`Self::with_capacity`] with [`LinearRelation::num_scalars`]) avoids
 /// even that copy.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct Witness<F: PrimeField> {
+#[derive(Zeroize)]
+#[cfg_attr(feature = "zeroize", derive(ZeroizeOnDrop))]
+pub struct Witness<F: ScalarField> {
     scalars: Vec<F>,
 }
 
-impl<F: PrimeField> Witness<F> {
+impl<F: ScalarField> Witness<F> {
     /// The empty witness.
     #[must_use]
     pub fn new() -> Self {
@@ -119,19 +123,19 @@ impl<F: PrimeField> Witness<F> {
     }
 }
 
-impl<F: PrimeField> Default for Witness<F> {
+impl<F: ScalarField> Default for Witness<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<F: PrimeField> From<Vec<F>> for Witness<F> {
+impl<F: ScalarField> From<Vec<F>> for Witness<F> {
     fn from(scalars: Vec<F>) -> Self {
         Self { scalars }
     }
 }
 
-impl<F: PrimeField> FromIterator<F> for Witness<F> {
+impl<F: ScalarField> FromIterator<F> for Witness<F> {
     /// Collects through [`Witness::push`], so an iterator with an inexact size hint cannot
     /// leave an unwiped buffer behind either.
     fn from_iter<I: IntoIterator<Item = F>>(iter: I) -> Self {
@@ -144,7 +148,7 @@ impl<F: PrimeField> FromIterator<F> for Witness<F> {
     }
 }
 
-impl<F: PrimeField> Deref for Witness<F> {
+impl<F: ScalarField> Deref for Witness<F> {
     type Target = [F];
 
     fn deref(&self) -> &[F] {
@@ -152,7 +156,7 @@ impl<F: PrimeField> Deref for Witness<F> {
     }
 }
 
-impl<F: PrimeField> fmt::Debug for Witness<F> {
+impl<F: ScalarField> fmt::Debug for Witness<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Witness(<redacted; {} scalars>)", self.scalars.len())
     }
@@ -187,7 +191,7 @@ where
 /// [`Error::LengthMismatch`] if the witness does not have one value per mask.
 // By value on purpose: taking the state away from the caller is what enforces single use.
 #[allow(clippy::needless_pass_by_value)]
-pub fn respond<F: PrimeField>(
+pub fn respond<F: ScalarField>(
     state: ProverState<F>,
     witness: &[F],
     c: &F,
@@ -227,6 +231,10 @@ pub fn verify<R: LinearRelation>(rel: &R, a: &R::Image, c: &R::Scalar, z: &[R::S
 /// and `A` is determined by `(c, z)`. Needs no witness, and therefore also "works" for false
 /// statements.
 ///
+/// Runs in variable time ([`LinearRelation::recompute_commitment`]): every value it handles is
+/// part of the transcript it returns. A composition that must hide which of its branches is
+/// simulated (an OR proof, which this crate does not build) cannot rely on it for its timing.
+///
 /// # Errors
 /// Propagates an evaluation error of the relation (none for the relations of this crate).
 pub fn simulate<R, Rng>(
@@ -261,8 +269,8 @@ pub fn extract<R: LinearRelation>(
     (c1, z1): (&R::Scalar, &[R::Scalar]),
     (c2, z2): (&R::Scalar, &[R::Scalar]),
 ) -> Option<Vec<R::Scalar>> {
-    // `inverse` is `None` exactly for `c1 == c2`; field division by zero would panic.
-    let inv = (*c1 - *c2).inverse()?;
+    // `invert` is `None` exactly for `c1 == c2`
+    let inv: R::Scalar = Option::from((*c1 - *c2).invert())?;
     if !verify(rel, a, c1, z1) || !verify(rel, a, c2, z2) {
         return None;
     }
@@ -272,16 +280,16 @@ pub fn extract<R: LinearRelation>(
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fr, G1Projective};
-    use ark_ec::PrimeGroup;
-    use ark_ff::{UniformRand, Zero};
+    use ff::Field;
+
+    use crate::curve::{G1Projective, Scalar as Fr, ScalarField};
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::sigma::relation::{GroupRelation, LinearEquation};
 
     fn schnorr(x: Fr) -> GroupRelation<G1Projective> {
-        let g = G1Projective::generator();
+        let g = G1Projective::GENERATOR;
         let mut rel = GroupRelation::new();
         let var = rel.alloc_scalar();
         rel.add_equation(LinearEquation::dlog(var, g, g * x))
@@ -292,14 +300,14 @@ mod tests {
     #[test]
     fn schnorr_round_trip_matches_the_textbook_equation() {
         let mut rng = StdRng::seed_from_u64(1);
-        let x = Fr::rand(&mut rng);
+        let x = Fr::uniform(&mut rng);
         let rel = schnorr(x);
         let (a, st) = commit(&rel, &mut rng).unwrap();
-        let c = Fr::rand(&mut rng);
+        let c = Fr::uniform(&mut rng);
         let z = respond(st, &[x], &c).unwrap();
         assert!(verify(&rel, &a, &c, &z));
         // P^z = A · T^c
-        let g = G1Projective::generator();
+        let g = G1Projective::GENERATOR;
         assert_eq!(g * z[0], a[0] + (g * x) * c);
     }
 
@@ -323,7 +331,7 @@ mod tests {
         let rel = schnorr(Fr::from(3u64));
         let (_, mut st) = commit(&rel, &mut rng).unwrap();
         assert_eq!(format!("{st:?}"), "ProverState(<redacted>)");
-        assert!(!st.masks[0].is_zero());
+        assert!(!bool::from(st.masks[0].is_zero()));
         st.zeroize();
         assert!(st.masks.is_empty());
 
@@ -336,9 +344,13 @@ mod tests {
         w.zeroize();
         assert!(w.is_empty());
 
-        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<ProverState<Fr>>();
-        assert_zeroize_on_drop::<Witness<Fr>>();
+        // The marker of the wipe on drop, which only the feature `zeroize` gives.
+        #[cfg(feature = "zeroize")]
+        {
+            fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+            assert_zeroize_on_drop::<ProverState<Fr>>();
+            assert_zeroize_on_drop::<Witness<Fr>>();
+        }
     }
 
     /// A witness sized from the relation never moves its buffer (the `Σ-BBS` possession witness
@@ -371,7 +383,7 @@ mod tests {
         let before = w.as_ptr();
         let old = w.migrate(8);
         assert_eq!(old.as_ptr(), before);
-        assert_eq!(old, vec![Fr::zero(); 2]);
+        assert_eq!(old, vec![Fr::ZERO; 2]);
         assert_ne!(w.as_ptr(), before);
         assert_eq!(&*w, &values[..2]);
         assert!(w.scalars.capacity() >= 8);

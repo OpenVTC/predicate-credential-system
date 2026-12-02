@@ -1,68 +1,62 @@
 //! Hash-to-group oracles for BLS12-381 (`H_2 = htag`, §2.1 and §3.1.1).
 //!
-//! The hash-to-curve oracles of the library name a concrete curve here: arkworks 0.6.0 ships
-//! hash-to-curve configurations for BLS12-381 (and BLS12-377) only. (The other modules that name
-//! BLS12-381 are [`crate::sigma::ciphersuite`], for the identifiers in the Fiat-Shamir tag, and
+//! The hash-to-curve oracles of the library name a concrete curve here, as a hash to a curve is
+//! specific to the curve. (The other modules that name BLS12-381 are [`crate::curve`] and
 //! [`crate::pcreds::pairing::ietf`].)
 //!
 //! Implementation notes:
 //!
 //! * [`G1Hasher`] and [`G2Hasher`] wrap the RFC 9380 suites `BLS12381G1_XMD:SHA-256_SSWU_RO_`
-//!   and `BLS12381G2_XMD:SHA-256_SSWU_RO_` as implemented by arkworks
-//!   (`MapToCurveBasedHasher<_, DefaultFieldHasher<Sha256, 128>, WBMap<_>>`: hash to two field
-//!   elements, map both to the curve, add, clear the cofactor).
+//!   and `BLS12381G2_XMD:SHA-256_SSWU_RO_` as implemented by `bls12_381_plus` (`hash` with
+//!   `expand_message_xmd` over SHA-256: hash to two field elements, map both to the curve, add,
+//!   clear the cofactor). Their outputs are those of arkworks' suites, which earlier versions of
+//!   this crate used (the known answers below are unchanged).
 //! * The suite is applied to the framed input [`oracle_input`]`(deployment, counter, msg)` under
 //!   the tag `PCS-V1 ‖ dst_suffix`, so an output is *not* the RFC hash of the bare `msg`.
 //! * Outputs lie in the prime-order subgroup. The identity is a possible output of the RFC map
 //!   (with negligible probability); since the range of `htag` is `G_1 \ {1}`, such an output is
 //!   re-hashed with the next counter value.
+//! * The inputs are public (identifiers, labels, counters), so the running time of the hash may
+//!   depend on them.
 
-use ark_bls12_381::{G1Projective, G2Projective, g1, g2};
-use ark_ec::{
-    AffineRepr, CurveGroup,
-    hashing::{HashToCurve, curve_maps::wb::WBMap, map_to_curve_hasher::MapToCurveBasedHasher},
-};
-use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use sha2::Sha256;
+use hash2curve::ExpandMsgXmd;
+use sha2_0_11::Sha256;
 
-use super::{H2_SUFFIX, HashToGroup, domain_separation_tag, oracle_input};
-use crate::error::Error;
+use super::{HashToGroup, domain_separation_tag, oracle_input};
+use crate::{
+    curve::{G1Projective, G2Projective, PrimeGroup},
+    error::Error,
+};
 
-/// RFC 9380 suite `BLS12381G1_XMD:SHA-256_SSWU_RO_` (the domain-separation tag is a parameter).
-type G1Suite =
-    MapToCurveBasedHasher<G1Projective, DefaultFieldHasher<Sha256, 128>, WBMap<g1::Config>>;
-/// RFC 9380 suite `BLS12381G2_XMD:SHA-256_SSWU_RO_` (the domain-separation tag is a parameter).
-type G2Suite =
-    MapToCurveBasedHasher<G2Projective, DefaultFieldHasher<Sha256, 128>, WBMap<g2::Config>>;
+/// `expand_message_xmd` with SHA-256, the expander of both suites.
+type Xmd = ExpandMsgXmd<Sha256>;
 
-/// One attempt: `Ok(None)` if the suite returned the identity.
-fn try_hash<C: CurveGroup, S: HashToCurve<C>>(
-    domain: &[u8],
-    dst_suffix: &[u8],
-    counter: u64,
-    msg: &[u8],
-) -> Result<Option<C>, Error> {
-    let suite = S::new(&domain_separation_tag(dst_suffix))?;
-    let point = suite.hash(&oracle_input(domain, counter, msg))?;
-    Ok((!point.is_zero()).then(|| point.into_group()))
+/// RFC 9380 suite `BLS12381G1_XMD:SHA-256_SSWU_RO_` under the domain-separation tag `dst`.
+fn g1_suite(msg: &[u8], dst: &[u8]) -> G1Projective {
+    G1Projective::hash::<Xmd>(msg, dst)
+}
+
+/// RFC 9380 suite `BLS12381G2_XMD:SHA-256_SSWU_RO_` under the domain-separation tag `dst`.
+fn g2_suite(msg: &[u8], dst: &[u8]) -> G2Projective {
+    G2Projective::hash::<Xmd>(msg, dst)
 }
 
 /// Hashes with increasing counters until the output is not the identity.
 ///
-/// Every iteration fails with negligible probability only: an identity output has probability
-/// about `1/p`, and the `Err` branch of the arkworks suite is unreachable for the BLS12-381
-/// Wahby-Boneh maps (in arkworks 0.6.0 neither `new` nor `map_to_curve` of these suites
-/// constructs an error; [`HashToGroup::new`] additionally exercises the suite once). The loop
-/// therefore terminates after one iteration in practice and never panics.
-fn hash_to_group<C: CurveGroup, S: HashToCurve<C>>(
+/// An identity output has probability about `1/p`, so the loop terminates after one iteration in
+/// practice. The suites never fail: the tag `PCS-V1 ‖ dst_suffix` is never empty.
+fn hash_to_group<G: PrimeGroup>(
+    suite: fn(&[u8], &[u8]) -> G,
     domain: &[u8],
     dst_suffix: &[u8],
     msg: &[u8],
-) -> C {
+) -> G {
+    let dst = domain_separation_tag(dst_suffix);
     let mut counter = 0u64;
     loop {
-        if let Ok(Some(point)) = try_hash::<C, S>(domain, dst_suffix, counter, msg) {
+        let point = suite(&oracle_input(domain, counter, msg), &dst);
+        if !bool::from(point.is_identity()) {
             return point;
         }
         counter = counter.wrapping_add(1);
@@ -70,7 +64,7 @@ fn hash_to_group<C: CurveGroup, S: HashToCurve<C>>(
 }
 
 macro_rules! bls12_381_hasher {
-    ($(#[$doc:meta])* $name:ident, $group:ty, $suite:ty) => {
+    ($(#[$doc:meta])* $name:ident, $group:ty, $suite:path) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
         pub struct $name {
@@ -79,8 +73,6 @@ macro_rules! bls12_381_hasher {
 
         impl HashToGroup<$group> for $name {
             fn new(domain: &[u8]) -> Result<Self, Error> {
-                // Surface a broken suite at construction time instead of inside `hash`.
-                try_hash::<$group, $suite>(domain, H2_SUFFIX, 0, b"self-test")?;
                 Ok(Self {
                     domain: domain.to_vec(),
                 })
@@ -91,7 +83,7 @@ macro_rules! bls12_381_hasher {
             }
 
             fn hash(&self, dst_suffix: &[u8], msg: &[u8]) -> $group {
-                hash_to_group::<$group, $suite>(&self.domain, dst_suffix, msg)
+                hash_to_group::<$group>($suite, &self.domain, dst_suffix, msg)
             }
         }
     };
@@ -101,23 +93,23 @@ bls12_381_hasher!(
     /// Random oracle into `G_1 \ {1}` of BLS12-381; instantiates `htag` for `Tag_DDH`.
     G1Hasher,
     G1Projective,
-    G1Suite
+    g1_suite
 );
 bls12_381_hasher!(
     /// Random oracle into `G_2 \ {1}` of BLS12-381.
     G2Hasher,
     G2Projective,
-    G2Suite
+    g2_suite
 );
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fr, G1Affine, G2Affine};
-    use ark_ec::PrimeGroup;
-    use ark_ff::{PrimeField, Zero};
-
     use super::*;
-    use crate::serialization::WireFormat;
+    use crate::{
+        curve::{G1Affine, G2Affine, Scalar as Fr},
+        hash::{H2_SUFFIX, scalar_bytes},
+        serialization::WireFormat,
+    };
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -130,21 +122,15 @@ mod tests {
         for i in 0u64..32 {
             let msg = i.to_le_bytes();
             let p = h1.hash(H2_SUFFIX, &msg);
-            assert!(!p.is_zero());
-            assert!(p.mul_bigint(Fr::MODULUS).is_zero());
+            assert!(!bool::from(p.is_identity()));
+            assert!(bool::from(G1Affine::from(p).is_torsion_free()));
             // validated decoding re-checks curve and subgroup membership
-            assert_eq!(
-                G1Affine::from_bytes(&p.to_bytes().unwrap()).unwrap(),
-                p.into_affine()
-            );
+            assert_eq!(G1Projective::read_encoded(&p.encoded()), Some(p));
 
             let q = h2.hash(H2_SUFFIX, &msg);
-            assert!(!q.is_zero());
-            assert!(q.mul_bigint(Fr::MODULUS).is_zero());
-            assert_eq!(
-                G2Affine::from_bytes(&q.to_bytes().unwrap()).unwrap(),
-                q.into_affine()
-            );
+            assert!(!bool::from(q.is_identity()));
+            assert!(bool::from(G2Affine::from(q).is_torsion_free()));
+            assert_eq!(G2Projective::read_encoded(&q.encoded()), Some(q));
         }
     }
 
@@ -174,7 +160,12 @@ mod tests {
         let a = G1Hasher::new(b"a").unwrap();
         assert_ne!(ab.hash(H2_SUFFIX, b"c"), a.hash(H2_SUFFIX, b"bc"));
         // the empty deployment label is fine: the domain-separation tag is never empty
-        assert!(!G1Hasher::new(b"").unwrap().hash(H2_SUFFIX, b"").is_zero());
+        assert!(!bool::from(
+            G1Hasher::new(b"")
+                .unwrap()
+                .hash(H2_SUFFIX, b"")
+                .is_identity()
+        ));
     }
 
     #[test]
@@ -183,7 +174,7 @@ mod tests {
         let s = Fr::from(77u64);
         assert_eq!(
             h.hash_scalar(H2_SUFFIX, &s),
-            h.hash(H2_SUFFIX, &s.to_bytes().unwrap())
+            h.hash(H2_SUFFIX, &scalar_bytes(&s))
         );
         assert_ne!(
             h.hash_scalar(H2_SUFFIX, &s),
@@ -197,8 +188,8 @@ mod tests {
         let gens = h.generators(b"/BBS-GENERATORS", 4);
         assert_eq!(gens.len(), 4);
         for (i, g) in gens.iter().enumerate() {
-            assert!(!g.is_zero());
-            assert_ne!(*g, G1Projective::generator());
+            assert!(!bool::from(g.is_identity()));
+            assert_ne!(*g, G1Projective::GENERATOR);
             for other in &gens[i + 1..] {
                 assert_ne!(g, other);
             }
@@ -217,30 +208,16 @@ mod tests {
         assert_eq!(h.hash(H2_SUFFIX, b"x"), back.hash(H2_SUFFIX, b"x"));
     }
 
-    /// The type alias really is the RFC 9380 suite `BLS12381G1_XMD:SHA-256_SSWU_RO_`: test
-    /// vector for `msg = ""` as shipped with ark-bls12-381 0.6.0
-    /// (`src/curves/tests/BLS12381G1_XMD-SHA-256_SSWU_RO_.json`).
+    /// The suite really is RFC 9380 `BLS12381G1_XMD:SHA-256_SSWU_RO_`: the vector for `msg = ""`
+    /// of RFC 9380 Appendix J.9.1. The uncompressed encoding of a point other than the identity is
+    /// `x ‖ y`, each big-endian, with the three flag bits zero.
     #[test]
     fn underlying_suite_matches_the_rfc_9380_vector() {
-        use ark_bls12_381::Fq;
-        let fq = |hex: &str| {
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect();
-            Fq::from_be_bytes_mod_order(&bytes)
-        };
-        let suite = G1Suite::new(b"QUUX-V01-CS02-with-BLS12381G1_XMD:SHA-256_SSWU_RO_").unwrap();
+        let point = g1_suite(b"", b"QUUX-V01-CS02-with-BLS12381G1_XMD:SHA-256_SSWU_RO_");
         assert_eq!(
-            suite.hash(b"").unwrap(),
-            G1Affine::new(
-                fq(
-                    "052926add2207b76ca4fa57a8734416c8dc95e24501772c814278700eed6d1e4e8cf62d9c09db0fac349612b759e79a1"
-                ),
-                fq(
-                    "08ba738453bfed09cb546dbb0783dbb3a5f1f566ed67bb6be0e8c67e2e81a4cc68ee29813bb7994998f3eae0c9c6a265"
-                ),
-            )
+            hex(&G1Affine::from(point).to_uncompressed()),
+            "052926add2207b76ca4fa57a8734416c8dc95e24501772c814278700eed6d1e4e8cf62d9c09db0fac349612b759e79a1\
+             08ba738453bfed09cb546dbb0783dbb3a5f1f566ed67bb6be0e8c67e2e81a4cc68ee29813bb7994998f3eae0c9c6a265"
         );
     }
 
@@ -249,9 +226,8 @@ mod tests {
     #[test]
     fn wrapper_is_the_suite_on_the_framed_input() {
         let h = G1Hasher::new(b"kat").unwrap();
-        let suite = G1Suite::new(b"PCS-V1/H2").unwrap();
-        let expected = suite.hash(&oracle_input(b"kat", 0, b"abc")).unwrap();
-        assert_eq!(h.hash(H2_SUFFIX, b"abc").into_affine(), expected);
+        let expected = g1_suite(&oracle_input(b"kat", 0, b"abc"), b"PCS-V1/H2");
+        assert_eq!(h.hash(H2_SUFFIX, b"abc"), expected);
         // documented framing of the oracle input
         let mut framed = Vec::new();
         for (label, data) in [
@@ -274,21 +250,18 @@ mod tests {
     fn known_answers() {
         let h1 = G1Hasher::new(b"kat").unwrap();
         assert_eq!(
-            hex(&h1.hash(H2_SUFFIX, b"abc").to_bytes().unwrap()),
+            hex(&h1.hash(H2_SUFFIX, b"abc").encoded()),
             "93e4d29ca70c01951ebbe6f9ed5da64549df24b4ad6ef6c75759271c6d392f0d\
              96e96b58df526358f497454ceb032da7"
         );
         assert_eq!(
-            hex(&h1
-                .hash_scalar(H2_SUFFIX, &Fr::from(1u64))
-                .to_bytes()
-                .unwrap()),
+            hex(&h1.hash_scalar(H2_SUFFIX, &Fr::from(1u64)).encoded()),
             "b08e3a408e7a86ba1b60a07bd688b6303a8d29a702f22a7e43e47b4128adff59\
              aece9b7c6448c38733b88646dededbd1"
         );
         let h2 = G2Hasher::new(b"kat").unwrap();
         assert_eq!(
-            hex(&h2.hash(H2_SUFFIX, b"abc").to_bytes().unwrap()),
+            hex(&h2.hash(H2_SUFFIX, b"abc").encoded()),
             "89e60ec861d892acb0c8dcdb3ea414d476f6444cecc27942fad52a27544e9c00\
              2f60ced33d0b1024df48b0192525683f02dfdd657e5b4e1f55381b5aed626fa6\
              de8a13e7a0aa18aebc02a7439e7c306c50cccc65ba0fb1217c0bd193539674b7"

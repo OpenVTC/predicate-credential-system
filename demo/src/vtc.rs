@@ -25,7 +25,7 @@ use crate::{
     ProtoError,
     meta::{ProofContext, StatementMeta, id_binding},
     scheme::{
-        Bk, Fr, G1, Pcreds, deployment_label, event_token_label, monthly_token_label, point_text,
+        Bk, Fr, Pcreds, Tag, deployment_label, event_token_label, monthly_token_label, point_text,
         scalar_text,
     },
     token::{SpendOutcome, TokenIssuer, TokenRequest, TokenSpend},
@@ -577,8 +577,8 @@ impl Vtc {
     pub fn withdraw(
         &mut self,
         period: &str,
-        id: &G1,
-        tag: &G1,
+        id: &Tag,
+        tag: &Tag,
         proof: &FSProof<Fr>,
     ) -> Result<bool, ProtoError> {
         let hvk = self.hvk(period)?;

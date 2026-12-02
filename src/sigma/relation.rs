@@ -88,12 +88,9 @@
 
 use core::{cell::OnceCell, fmt::Debug};
 
-use ark_ec::{
-    CurveGroup, PrimeGroup,
-    pairing::{Pairing, PairingOutput},
-};
-use ark_ff::{One, PrimeField, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use crate::wipe::Secret;
+use ff::Field as _;
+use group::Group as _;
 
 use super::{
     ciphersuite::{group_suite, pairing_suite},
@@ -102,7 +99,10 @@ use super::{
         write_scalar,
     },
 };
-use crate::error::Error;
+use crate::{
+    curve::{Pairing, PrimeGroup, ScalarField},
+    error::Error,
+};
 
 /// Handle to a witness coordinate `x_j` of a relation (its scalar index `j`).
 ///
@@ -133,16 +133,16 @@ impl ScalarVar {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearEquation<G: PrimeGroup> {
     /// The image terms `(element, coefficient)`.
-    pub image: Vec<(G, G::ScalarField)>,
+    pub image: Vec<(G, G::Scalar)>,
     /// The terms `(variable, base, coefficient)`. A variable may occur several times.
-    pub terms: Vec<(ScalarVar, G, G::ScalarField)>,
+    pub terms: Vec<(ScalarVar, G, G::Scalar)>,
 }
 
 impl<G: PrimeGroup> LinearEquation<G> {
     /// The equation `target = Σ_i x[var_i] · base_i`: one image term and every coefficient 1.
     #[must_use]
     pub fn new(terms: Vec<(ScalarVar, G)>, target: G) -> Self {
-        let one = G::ScalarField::one();
+        let one = G::Scalar::ONE;
         Self {
             image: vec![(target, one)],
             terms: terms
@@ -159,25 +159,25 @@ impl<G: PrimeGroup> LinearEquation<G> {
         Self::new(vec![(var, base)], target)
     }
 
-    /// The value `Σ_k a_k · A_k` of the left-hand side.
+    /// The value `Σ_k a_k · A_k` of the left-hand side, whose elements and coefficients are the
+    /// public constants of the statement (in variable time).
     #[must_use]
     pub fn image_value(&self) -> G {
-        self.image
-            .iter()
-            .map(|(element, coeff)| *element * coeff)
-            .sum()
+        let (elements, coeffs): (Vec<G>, Vec<G::Scalar>) = self.image.iter().copied().unzip();
+        G::multi_scalar_mul_vartime(&elements, &coeffs)
     }
 
-    /// The value `Σ_i b_i · x[v_i] · B_i` of the right-hand side at `scalars`.
+    /// The value `Σ_i b_i · x[v_i] · B_i` of the right-hand side at `scalars`, which may be secret
+    /// (in constant time).
     ///
     /// # Errors
     /// [`Error::UnallocatedVariable`] if a variable has no value in `scalars`.
-    pub fn evaluate(&self, scalars: &[G::ScalarField]) -> Result<G, Error> {
-        let mut acc = G::zero();
+    pub fn evaluate(&self, scalars: &[G::Scalar]) -> Result<G, Error> {
+        let mut products = Products::with_capacity(self.terms.len());
         for (var, base, coeff) in &self.terms {
-            acc += *base * (*coeff * *lookup(scalars, *var)?);
+            products.push(*base, *coeff * *lookup(scalars, *var)?);
         }
-        Ok(acc)
+        Ok(products.sum(Scalars::Secret))
     }
 }
 
@@ -203,7 +203,7 @@ pub struct GtEquation<E: Pairing> {
 pub type GtImageTerm<E> = (
     <E as Pairing>::G1,
     <E as Pairing>::G2,
-    <E as Pairing>::ScalarField,
+    <E as Pairing>::Scalar,
 );
 
 /// A term `(variable, P, Q, coeff)` of a [`GtEquation`]: `coeff · x[variable] · e(P, Q)`.
@@ -211,7 +211,7 @@ pub type GtTerm<E> = (
     ScalarVar,
     <E as Pairing>::G1,
     <E as Pairing>::G2,
-    <E as Pairing>::ScalarField,
+    <E as Pairing>::Scalar,
 );
 
 impl<E: Pairing> GtEquation<E> {
@@ -220,7 +220,7 @@ impl<E: Pairing> GtEquation<E> {
     /// variable (as `Y = x · (E_0 + E_1)` becomes `x · E_0 + x · E_1` in §3.2).
     #[must_use]
     pub fn new(terms: Vec<(ScalarVar, PairingProduct<E>)>, target: PairingProduct<E>) -> Self {
-        let one = E::ScalarField::one();
+        let one = E::Scalar::ONE;
         Self {
             image: target.into_iter().map(|(p, q)| (p, q, one)).collect(),
             terms: terms
@@ -232,24 +232,16 @@ impl<E: Pairing> GtEquation<E> {
 }
 
 /// `Σ_k e(P_k, Q_k)` (multiplicatively `∏_k e(P_k, Q_k)`) with one Miller loop per pair and ONE
-/// final exponentiation. The empty product is the identity of `G_T`.
-///
-/// This is the panic-free form of `Pairing::multi_pairing`, shared by the `G_T` equations of
-/// this module and by the pairing-product verification equations of the credential bases.
+/// final exponentiation ([`Pairing::multi_pairing`]). The empty product is the identity of
+/// `G_T`. Shared by the `G_T` equations of this module and by the pairing-product verification
+/// equations of the credential bases.
 ///
 /// # Errors
-/// [`Error::DegenerateInput`] if the final exponentiation is undefined (a zero Miller-loop
-/// value). Implementation note: this does not happen for points of `G_1 × G_2`, identity
-/// included. The error exists so that no input can cause a panic.
-pub fn pairing_product<E: Pairing>(pairs: &[(E::G1, E::G2)]) -> Result<PairingOutput<E>, Error> {
-    let (ps, qs): (Vec<E::G1>, Vec<E::G2>) = pairs.iter().copied().unzip();
-    let ps = E::G1::normalize_batch(&ps);
-    let qs = E::G2::normalize_batch(&qs);
-    // `multi_pairing` unwraps the final exponentiation; going through the `Option` keeps this
-    // path panic-free whatever the inputs are.
-    E::final_exponentiation(E::multi_miller_loop(ps, qs)).ok_or(Error::DegenerateInput(
-        "final exponentiation of a zero Miller loop value",
-    ))
+/// None: the final exponentiation is defined for every point of `G_1 × G_2`, identity included,
+/// and the pairing never panics. The `Result` keeps the interface of earlier versions, whose
+/// pairing library reported an undefined final exponentiation.
+pub fn pairing_product<E: Pairing>(pairs: &[(E::G1, E::G2)]) -> Result<E::Gt, Error> {
+    Ok(E::multi_pairing(pairs))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -285,22 +277,24 @@ pub struct IndexedGtEquation<F> {
 pub trait LinearRelation {
     /// The common scalar field `F = Z_p` of all groups of the statement, and the challenge
     /// space `C` of the protocol.
-    type Scalar: PrimeField;
+    type Scalar: ScalarField;
     /// An element of the image group `H` (one group element per equation).
-    type Image: Clone + Debug + PartialEq + Eq + CanonicalSerialize + CanonicalDeserialize;
+    type Image: Clone + Debug + PartialEq + Eq;
 
     /// The number `n` of witness coordinates: `num_scalars` of Sigma -04 §3.2, the largest
     /// scalar index a term uses plus one (0 without terms).
     fn num_scalars(&self) -> usize;
 
-    /// `φ(scalars)`: `map(instance, scalars)` of Sigma -04 §3.3.
+    /// `φ(scalars)`: `map(instance, scalars)` of Sigma -04 §3.3. In constant time
+    /// ([`PrimeGroup::multi_scalar_mul`]): the scalars may be secret (the masks of a commitment).
     ///
     /// # Errors
     /// [`Error::LengthMismatch`] unless `scalars.len() == self.num_scalars()`.
     fn evaluate(&self, scalars: &[Self::Scalar]) -> Result<Self::Image, Error>;
 
     /// `φ(z) − c·Y`: the commitment a verifier reconstructs from challenge and responses
-    /// (`SimulateCommitment` of Sigma -04 §4.4, multiplicatively `∏ B_i^{z_i} · T^{-c}`).
+    /// (`SimulateCommitment` of Sigma -04 §4.4, multiplicatively `∏ B_i^{z_i} · T^{-c}`). In
+    /// VARIABLE time ([`PrimeGroup::multi_scalar_mul_vartime`]): `c` and `z` are public.
     ///
     /// # Errors
     /// [`Error::LengthMismatch`] unless `z.len() == self.num_scalars()`.
@@ -310,7 +304,8 @@ pub trait LinearRelation {
         z: &[Self::Scalar],
     ) -> Result<Self::Image, Error>;
 
-    /// Whether `φ(witness) = Y`, i.e. `(statement, witness) ∈ R`. `false` on a wrong length.
+    /// Whether `φ(witness) = Y`, i.e. `(statement, witness) ∈ R`. `false` on a wrong length. In
+    /// constant time in the witness.
     fn is_satisfied_by(&self, witness: &[Self::Scalar]) -> bool;
 
     /// `ValidateInstance` of Sigma -04 §3.5 (and its analogue for the pairing extension).
@@ -362,7 +357,7 @@ impl<'a, G: PrimeGroup> Table<'a, G> {
 
     fn get(&self, index: usize) -> Result<G, Error> {
         match index {
-            0 => Ok(G::zero()),
+            0 => Ok(G::identity()),
             1 => Ok(*self.generator.get_or_init(G::generator)),
             i => self
                 .elements
@@ -380,7 +375,7 @@ const UNUSED: &str = "an element that no equation uses";
 /// The index of `value` in the table of `elements`, appending it if it is new: the identity is
 /// 0, the generator 1.
 fn intern<G: PrimeGroup>(elements: &mut Vec<G>, generator: &OnceCell<G>, value: &G) -> usize {
-    if value.is_zero() {
+    if bool::from(value.is_identity()) {
         return 0;
     }
     if value == generator.get_or_init(G::generator) {
@@ -420,49 +415,113 @@ fn check_len(expected: usize, actual: usize) -> Result<(), Error> {
     }
 }
 
-/// `scale · element` for a PUBLIC scale, without a multiplication for `0` and `±1`.
-fn scaled<G: PrimeGroup>(element: G, scale: G::ScalarField) -> G {
-    if scale.is_zero() {
-        G::zero()
-    } else if scale.is_one() {
-        element
-    } else if (-scale).is_one() {
-        -element
-    } else {
-        element * scale
+/// Whether the scalars of an evaluation may be secret (masks, a witness), which takes the
+/// constant-time multi-scalar multiplication, or are all public (the challenge and the responses
+/// that a verifier holds), which takes the faster variable-time one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scalars {
+    Secret,
+    Public,
+}
+
+impl Scalars {
+    /// `Σ scalars[i] · points[i]` by the multi-scalar multiplication that fits.
+    fn sum_of_products<G: PrimeGroup>(self, points: &[G], scalars: &[G::Scalar]) -> G {
+        match self {
+            Self::Secret => G::multi_scalar_mul(points, scalars),
+            Self::Public => G::multi_scalar_mul_vartime(points, scalars),
+        }
     }
 }
 
-/// `Σ coeff · x[s] · element(index)` over the terms of `eq`. The scalars may be secret (masks,
-/// witness), so every term costs one multiplication, whatever its value.
-fn eval_terms<G: PrimeGroup>(
+/// The products of one sum `Σ s_k · P_k` that an evaluation collects, with the public products
+/// of scale `±1` (the usual coefficients of image terms) added on the side, without a
+/// multiplication.
+struct Products<G: PrimeGroup> {
+    units: G,
+    points: Vec<G>,
+    scales: Secret<Vec<G::Scalar>>,
+}
+
+impl<G: PrimeGroup> Products<G> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            units: G::identity(),
+            points: Vec::with_capacity(capacity),
+            scales: Secret::new(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// A product whose scale may be secret: it costs its share of the multiplication whatever
+    /// its value.
+    fn push(&mut self, point: G, scale: G::Scalar) {
+        self.points.push(point);
+        self.scales.push(scale);
+    }
+
+    /// A product with a PUBLIC scale: no multiplication for `0` and `±1`.
+    fn push_public(&mut self, point: G, scale: G::Scalar) {
+        if scale == G::Scalar::ONE {
+            self.units += point;
+        } else if -scale == G::Scalar::ONE {
+            self.units -= point;
+        } else if !bool::from(scale.is_zero()) {
+            self.push(point, scale);
+        }
+    }
+
+    /// The sum, by the multi-scalar multiplication that fits `scalars`.
+    fn sum(&self, scalars: Scalars) -> G {
+        self.units + scalars.sum_of_products(&self.points, &self.scales)
+    }
+}
+
+/// A `G_2` element of a `G_T` equation (its index and value) with the products of the pairs
+/// that share it, which become the `G_1` side of one pair.
+type G1Side<E> = (usize, <E as Pairing>::G2, Products<<E as Pairing>::G1>);
+
+/// The products on the `G_1` side of the `G_2` element of index `i2`, appended at its first use.
+fn g1_side<'s, E: Pairing>(
+    sides: &'s mut Vec<G1Side<E>>,
+    t2: &Table<'_, E::G2>,
+    i2: usize,
+) -> Result<&'s mut Products<E::G1>, Error> {
+    let k = match sides.iter().position(|(index, _, _)| *index == i2) {
+        Some(k) => k,
+        None => {
+            sides.push((i2, t2.get(i2)?, Products::with_capacity(2)));
+            sides.len() - 1
+        }
+    };
+    Ok(&mut sides[k].2)
+}
+
+/// `Σ coeff · x[s] · element(index)` over the terms of `eq` and, with `image = Some(factor)` for
+/// a PUBLIC factor, `factor · Σ coeff · element(index)` over its image terms, in one multi-scalar
+/// multiplication. The terms' scalars may be secret (masks, a witness), so every term costs its
+/// share of the multiplication whatever its value.
+fn eval_equation<G: PrimeGroup>(
     table: &Table<'_, G>,
-    eq: &IndexedEquation<G::ScalarField>,
-    scalars: &[G::ScalarField],
+    eq: &IndexedEquation<G::Scalar>,
+    scalars: &[G::Scalar],
+    image: Option<G::Scalar>,
+    secrecy: Scalars,
 ) -> Result<G, Error> {
-    let mut acc = G::zero();
+    let mut products = Products::with_capacity(eq.terms.len() + eq.image.len());
     for (var, index, coeff) in &eq.terms {
         let x = *lookup(scalars, *var)?;
         if *index != 0 {
-            acc += table.get(*index)? * (*coeff * x);
+            products.push(table.get(*index)?, *coeff * x);
         }
     }
-    Ok(acc)
-}
-
-/// `factor · Σ coeff · element(index)` over the image terms of `eq`, for a PUBLIC factor.
-fn eval_image<G: PrimeGroup>(
-    table: &Table<'_, G>,
-    eq: &IndexedEquation<G::ScalarField>,
-    factor: G::ScalarField,
-) -> Result<G, Error> {
-    let mut acc = G::zero();
-    for (index, coeff) in &eq.image {
-        if *index != 0 {
-            acc += scaled(table.get(*index)?, factor * coeff);
+    if let Some(factor) = image {
+        for (index, coeff) in &eq.image {
+            if *index != 0 {
+                products.push_public(table.get(*index)?, factor * coeff);
+            }
         }
     }
-    Ok(acc)
+    Ok(products.sum(secrecy))
 }
 
 /// The largest scalar index plus one over terms.
@@ -529,7 +588,7 @@ fn validate_equations<F>(equations: &[IndexedEquation<F>], uses: &mut Uses) -> R
 }
 
 /// The equation part of `SerializeLinearRelation` (§3.6, steps 2 to 12).
-fn write_equations<F: PrimeField>(
+fn write_equations<F: ScalarField>(
     out: &mut Vec<u8>,
     equations: &[IndexedEquation<F>],
 ) -> Result<(), Error> {
@@ -551,14 +610,14 @@ fn write_equations<F: PrimeField>(
 }
 
 /// `Group.serialize(elements)`.
-fn write_elements<G: CanonicalSerialize>(out: &mut Vec<u8>, elements: &[G]) -> Result<(), Error> {
+fn write_elements<G: PrimeGroup>(out: &mut Vec<u8>, elements: &[G]) -> Result<(), Error> {
     elements.iter().try_for_each(|e| write_element(out, e))
 }
 
 /// The value form of an equation by index.
 fn resolve<G: PrimeGroup>(
     table: &Table<'_, G>,
-    eq: &IndexedEquation<G::ScalarField>,
+    eq: &IndexedEquation<G::Scalar>,
 ) -> Result<LinearEquation<G>, Error> {
     Ok(LinearEquation {
         image: eq
@@ -584,7 +643,7 @@ fn resolve<G: PrimeGroup>(
 pub struct GroupRelation<G: PrimeGroup> {
     allocated: usize,
     elements: Vec<G>,
-    equations: Vec<IndexedEquation<G::ScalarField>>,
+    equations: Vec<IndexedEquation<G::Scalar>>,
 }
 
 impl<G: PrimeGroup> Default for GroupRelation<G> {
@@ -664,7 +723,7 @@ impl<G: PrimeGroup> GroupRelation<G> {
 
     /// The equations, by index.
     #[must_use]
-    pub fn equations(&self) -> &[IndexedEquation<G::ScalarField>] {
+    pub fn equations(&self) -> &[IndexedEquation<G::Scalar>] {
         &self.equations
     }
 
@@ -729,19 +788,25 @@ impl<G: PrimeGroup> GroupRelation<G> {
         Ok(relation)
     }
 
-    fn image_parts(&self, c: &G::ScalarField, z: &[G::ScalarField]) -> Result<Vec<G>, Error> {
+    /// `φ(z) − c·Y`, with the multi-scalar multiplication that fits the secrecy of `z`.
+    fn image_parts(
+        &self,
+        c: &G::Scalar,
+        z: &[G::Scalar],
+        secrecy: Scalars,
+    ) -> Result<Vec<G>, Error> {
         check_len(self.num_scalars(), z.len())?;
         let table = Table::new(&self.elements);
         let minus_c = -*c;
         self.equations
             .iter()
-            .map(|eq| Ok(eval_terms(&table, eq, z)? + eval_image(&table, eq, minus_c)?))
+            .map(|eq| eval_equation(&table, eq, z, Some(minus_c), secrecy))
             .collect()
     }
 }
 
 impl<G: PrimeGroup> LinearRelation for GroupRelation<G> {
-    type Scalar = G::ScalarField;
+    type Scalar = G::Scalar;
     type Image = Vec<G>;
 
     fn num_scalars(&self) -> usize {
@@ -757,7 +822,7 @@ impl<G: PrimeGroup> LinearRelation for GroupRelation<G> {
         let table = Table::new(&self.elements);
         self.equations
             .iter()
-            .map(|eq| eval_terms(&table, eq, scalars))
+            .map(|eq| eval_equation(&table, eq, scalars, None, Scalars::Secret))
             .collect()
     }
 
@@ -766,12 +831,12 @@ impl<G: PrimeGroup> LinearRelation for GroupRelation<G> {
         c: &Self::Scalar,
         z: &[Self::Scalar],
     ) -> Result<Self::Image, Error> {
-        self.image_parts(c, z)
+        self.image_parts(c, z, Scalars::Public)
     }
 
     fn is_satisfied_by(&self, witness: &[Self::Scalar]) -> bool {
-        self.image_parts(&Self::Scalar::one(), witness)
-            .is_ok_and(|image| image.iter().all(Zero::is_zero))
+        self.image_parts(&Self::Scalar::ONE, witness, Scalars::Secret)
+            .is_ok_and(|image| image.iter().all(|g| bool::from(g.is_identity())))
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -805,23 +870,23 @@ impl<G: PrimeGroup> LinearRelation for GroupRelation<G> {
 
 /// An element of the image group `G_1^a × G_2^b × G_T^c` of a [`PairingRelation`]: one group
 /// element per equation, in insertion order within each group.
-#[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingImage<E: Pairing> {
     /// Components of the `G_1` equations.
     pub g1: Vec<E::G1>,
     /// Components of the `G_2` equations.
     pub g2: Vec<E::G2>,
     /// Components of the `G_T` equations.
-    pub gt: Vec<PairingOutput<E>>,
+    pub gt: Vec<E::Gt>,
 }
 
 impl<E: Pairing> PairingImage<E> {
     /// Whether every component is the identity.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        self.g1.iter().all(Zero::is_zero)
-            && self.g2.iter().all(Zero::is_zero)
-            && self.gt.iter().all(Zero::is_zero)
+        self.g1.iter().all(|g| bool::from(g.is_identity()))
+            && self.g2.iter().all(|g| bool::from(g.is_identity()))
+            && self.gt.iter().all(|g| bool::from(g.is_identity()))
     }
 }
 
@@ -834,9 +899,9 @@ pub struct PairingRelation<E: Pairing> {
     allocated: usize,
     g1_elements: Vec<E::G1>,
     g2_elements: Vec<E::G2>,
-    g1: Vec<IndexedEquation<E::ScalarField>>,
-    g2: Vec<IndexedEquation<E::ScalarField>>,
-    gt: Vec<IndexedGtEquation<E::ScalarField>>,
+    g1: Vec<IndexedEquation<E::Scalar>>,
+    g2: Vec<IndexedEquation<E::Scalar>>,
+    gt: Vec<IndexedGtEquation<E::Scalar>>,
 }
 
 impl<E: Pairing> Default for PairingRelation<E> {
@@ -928,7 +993,7 @@ impl<E: Pairing> PairingRelation<E> {
         elements: &mut Vec<G>,
         allocated: usize,
         equation: &LinearEquation<G>,
-    ) -> Result<IndexedEquation<G::ScalarField>, Error> {
+    ) -> Result<IndexedEquation<G::Scalar>, Error> {
         check_vars(equation.terms.iter().map(|(var, _, _)| *var), allocated)?;
         let generator = OnceCell::new();
         let image = equation
@@ -965,19 +1030,19 @@ impl<E: Pairing> PairingRelation<E> {
 
     /// The `G_1` equations, by index.
     #[must_use]
-    pub fn g1_equations(&self) -> &[IndexedEquation<E::ScalarField>] {
+    pub fn g1_equations(&self) -> &[IndexedEquation<E::Scalar>] {
         &self.g1
     }
 
     /// The `G_2` equations, by index.
     #[must_use]
-    pub fn g2_equations(&self) -> &[IndexedEquation<E::ScalarField>] {
+    pub fn g2_equations(&self) -> &[IndexedEquation<E::Scalar>] {
         &self.g2
     }
 
     /// The `G_T` equations, by index pairs.
     #[must_use]
-    pub fn gt_equations(&self) -> &[IndexedGtEquation<E::ScalarField>] {
+    pub fn gt_equations(&self) -> &[IndexedGtEquation<E::Scalar>] {
         &self.gt
     }
 
@@ -1005,7 +1070,7 @@ impl<E: Pairing> PairingRelation<E> {
     #[must_use]
     pub fn gt_linear_equations(&self) -> Vec<GtEquation<E>> {
         let (t1, t2) = (Table::new(&self.g1_elements), Table::new(&self.g2_elements));
-        let resolve_gt = |eq: &IndexedGtEquation<E::ScalarField>| -> Result<GtEquation<E>, Error> {
+        let resolve_gt = |eq: &IndexedGtEquation<E::Scalar>| -> Result<GtEquation<E>, Error> {
             Ok(GtEquation {
                 image: eq
                     .image
@@ -1025,28 +1090,55 @@ impl<E: Pairing> PairingRelation<E> {
             .collect()
     }
 
-    /// `Σ coeff · scale(s) · e(P, Q)` over the given pairs with ONE multi-pairing, for
-    /// `scale(s)` the scalar of each pair.
+    /// The value of the `G_T` equation `eq` at `(c, z)`: `Σ coeff · z[s] · e(P, Q)` over its
+    /// terms, minus `c · Σ coeff · e(P, Q)` over its image terms for `c ≠ 0`, with ONE
+    /// multi-pairing. The pairs that share their `G_2` element are combined on the `G_1` side
+    /// first, `Σ_k s_k · e(P_k, Q) = e(Σ_k s_k · P_k, Q)`, in one multi-scalar multiplication per
+    /// `G_2` element (by bilinearity the value is the same, with one Miller loop per element). A
+    /// pair with the identity on either side contributes nothing (`e(1, Q) = e(P, 1) = 1`).
     fn gt_value(
-        t1: &Table<'_, E::G1>,
-        t2: &Table<'_, E::G2>,
-        pairs: impl Iterator<Item = (usize, usize, E::ScalarField)>,
-    ) -> Result<PairingOutput<E>, Error> {
-        let mut product = Vec::new();
-        for (i1, i2, scalar) in pairs {
-            // e(1, Q) = e(P, 1) = 1
-            if i1 != 0 && i2 != 0 {
-                product.push((t1.get(i1)? * scalar, t2.get(i2)?));
+        (t1, t2): (&Table<'_, E::G1>, &Table<'_, E::G2>),
+        eq: &IndexedGtEquation<E::Scalar>,
+        c: &E::Scalar,
+        z: &[E::Scalar],
+        secrecy: Scalars,
+    ) -> Result<E::Gt, Error> {
+        // the scales of the terms first, so that an unallocated variable is reported first
+        let mut scales = Secret::new(Vec::with_capacity(eq.terms.len()));
+        for (var, _, _, coeff) in &eq.terms {
+            scales.push(*coeff * *lookup(z, *var)?);
+        }
+        // the G_2 elements in the order of their first use, each with its products on the G_1 side
+        let mut sides: Vec<G1Side<E>> = Vec::new();
+        for ((_, i1, i2, _), scale) in eq.terms.iter().zip(scales.iter()) {
+            if *i1 != 0 && *i2 != 0 {
+                let p = t1.get(*i1)?;
+                g1_side::<E>(&mut sides, t2, *i2)?.push(p, *scale);
             }
         }
-        pairing_product::<E>(&product)
+        if !bool::from(c.is_zero()) {
+            let minus_c = -*c;
+            for (i1, i2, coeff) in &eq.image {
+                if *i1 != 0 && *i2 != 0 {
+                    let p = t1.get(*i1)?;
+                    g1_side::<E>(&mut sides, t2, *i2)?.push_public(p, minus_c * coeff);
+                }
+            }
+        }
+        let pairs: Vec<(E::G1, E::G2)> = sides
+            .iter()
+            .map(|(_, q, products)| (products.sum(secrecy), *q))
+            .collect();
+        pairing_product::<E>(&pairs)
     }
 
-    /// The image of `φ(z) − c·Y` (for `c = 0`: `φ(z)`).
+    /// The image of `φ(z) − c·Y` (for `c = 0`: `φ(z)`), with the multi-scalar multiplications
+    /// that fit the secrecy of `z`.
     fn image_parts(
         &self,
-        c: &E::ScalarField,
-        z: &[E::ScalarField],
+        c: &E::Scalar,
+        z: &[E::Scalar],
+        secrecy: Scalars,
     ) -> Result<PairingImage<E>, Error> {
         check_len(self.num_scalars(), z.len())?;
         let (t1, t2) = (Table::new(&self.g1_elements), Table::new(&self.g2_elements));
@@ -1054,37 +1146,24 @@ impl<E: Pairing> PairingRelation<E> {
         let g1 = self
             .g1
             .iter()
-            .map(|eq| Ok(eval_terms(&t1, eq, z)? + eval_image(&t1, eq, minus_c)?))
+            .map(|eq| eval_equation(&t1, eq, z, Some(minus_c), secrecy))
             .collect::<Result<_, Error>>()?;
         let g2 = self
             .g2
             .iter()
-            .map(|eq| Ok(eval_terms(&t2, eq, z)? + eval_image(&t2, eq, minus_c)?))
+            .map(|eq| eval_equation(&t2, eq, z, Some(minus_c), secrecy))
             .collect::<Result<_, Error>>()?;
         let gt = self
             .gt
             .iter()
-            .map(|eq| {
-                let mut pairs = Vec::with_capacity(eq.terms.len() + eq.image.len());
-                for (var, i1, i2, coeff) in &eq.terms {
-                    pairs.push((*i1, *i2, *coeff * *lookup(z, *var)?));
-                }
-                if !c.is_zero() {
-                    pairs.extend(
-                        eq.image
-                            .iter()
-                            .map(|(i1, i2, coeff)| (*i1, *i2, minus_c * coeff)),
-                    );
-                }
-                Self::gt_value(&t1, &t2, pairs.into_iter())
-            })
+            .map(|eq| Self::gt_value((&t1, &t2), eq, c, z, secrecy))
             .collect::<Result<_, Error>>()?;
         Ok(PairingImage { g1, g2, gt })
     }
 }
 
 impl<E: Pairing> LinearRelation for PairingRelation<E> {
-    type Scalar = E::ScalarField;
+    type Scalar = E::Scalar;
     type Image = PairingImage<E>;
 
     fn num_scalars(&self) -> usize {
@@ -1101,7 +1180,7 @@ impl<E: Pairing> LinearRelation for PairingRelation<E> {
     }
 
     fn evaluate(&self, scalars: &[Self::Scalar]) -> Result<Self::Image, Error> {
-        self.image_parts(&Self::Scalar::zero(), scalars)
+        self.image_parts(&Self::Scalar::ZERO, scalars, Scalars::Secret)
     }
 
     fn recompute_commitment(
@@ -1109,11 +1188,11 @@ impl<E: Pairing> LinearRelation for PairingRelation<E> {
         c: &Self::Scalar,
         z: &[Self::Scalar],
     ) -> Result<Self::Image, Error> {
-        self.image_parts(c, z)
+        self.image_parts(c, z, Scalars::Public)
     }
 
     fn is_satisfied_by(&self, witness: &[Self::Scalar]) -> bool {
-        self.image_parts(&Self::Scalar::one(), witness)
+        self.image_parts(&Self::Scalar::ONE, witness, Scalars::Secret)
             .is_ok_and(|image| image.is_zero())
     }
 
@@ -1197,12 +1276,13 @@ impl<E: Pairing> LinearRelation for PairingRelation<E> {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-    use ark_ff::UniformRand;
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
-    use crate::sigma::codec::scalar_to_bytes;
+    use crate::{
+        curve::{Bls12_381, G1Projective, G2Projective, Gt, Scalar as Fr},
+        sigma::codec::scalar_to_bytes,
+    };
 
     type G1 = G1Projective;
     type G2 = G2Projective;
@@ -1211,10 +1291,8 @@ mod tests {
         n.to_le_bytes().to_vec()
     }
 
-    fn compressed<G: CanonicalSerialize>(g: &G) -> Vec<u8> {
-        let mut out = Vec::new();
-        g.serialize_compressed(&mut out).unwrap();
-        out
+    fn compressed<G: PrimeGroup>(g: &G) -> Vec<u8> {
+        g.encoded()
     }
 
     #[test]
@@ -1228,7 +1306,7 @@ mod tests {
 
         let mut small = GroupRelation::<G1>::new();
         let x = small.alloc_scalar();
-        let g = G1::generator();
+        let g = G1::GENERATOR;
         let h = g * Fr::from(3u64);
         assert_eq!(
             small.add_equation(LinearEquation::dlog(vars[2], h, h)),
@@ -1242,7 +1320,7 @@ mod tests {
         assert_eq!(small.add_equation(LinearEquation::dlog(x, g, g)), Ok(()));
 
         let mut rel = PairingRelation::<Bls12_381>::new();
-        let q = G2::generator() * Fr::from(5u64);
+        let q = G2::GENERATOR * Fr::from(5u64);
         let unallocated = Err(Error::UnallocatedVariable {
             index: 0,
             allocated: 0,
@@ -1262,8 +1340,8 @@ mod tests {
         let mut rel = PairingRelation::<Bls12_381>::new();
         let x = rel.alloc_scalar();
         let y = rel.alloc_scalar();
-        let (g, h) = (G1::generator(), G2::generator());
-        let (a, b) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+        let (g, h) = (G1::GENERATOR, G2::GENERATOR);
+        let (a, b) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
         rel.add_g1(LinearEquation::new(
             vec![(x, g), (y, g * a)],
             g * (a + a * b),
@@ -1306,8 +1384,8 @@ mod tests {
         use crate::sigma::{FSProof, fiat_shamir};
 
         let mut rng = StdRng::seed_from_u64(0x5e1b);
-        let (o1, o2) = (G1::zero(), G2::zero());
-        let (g, h) = (G1::generator(), G2::generator());
+        let (o1, o2) = (G1::IDENTITY, G2::IDENTITY);
+        let (g, h) = (G1::GENERATOR, G2::GENERATOR);
         let mut rel = PairingRelation::<Bls12_381>::new();
         let x = rel.alloc_scalar();
         rel.add_g1(LinearEquation::dlog(x, o1, o1)).unwrap();
@@ -1330,14 +1408,14 @@ mod tests {
 
         // vacuous: EVERY scalar is a witness, which is exactly why verifiers must run the
         // non-degeneracy checks themselves
-        let any = Fr::rand(&mut rng);
+        let any = Fr::uniform(&mut rng);
         assert!(rel.is_satisfied_by(&[any]));
         assert!(rel.evaluate(&[any]).unwrap().is_zero());
         let proof = fiat_shamir::prove(&rel, &[any], b"ctx", &mut rng).unwrap();
         assert!(fiat_shamir::verify(&rel, b"ctx", &proof));
         let garbage = FSProof {
             challenge: any,
-            responses: vec![Fr::rand(&mut rng)],
+            responses: vec![Fr::uniform(&mut rng)],
         };
         assert!(!fiat_shamir::verify(&rel, b"ctx", &garbage));
     }
@@ -1346,16 +1424,16 @@ mod tests {
     /// index 1, in the order of first occurrence (image terms before terms).
     #[test]
     fn elements_are_interned() {
-        let g = G1::generator();
+        let g = G1::GENERATOR;
         let (h, t) = (g * Fr::from(7u64), g * Fr::from(11u64));
         let mut rel = GroupRelation::<G1>::new();
         let x = rel.alloc_scalar();
         rel.add_equation(LinearEquation::dlog(x, h, t)).unwrap();
         rel.add_equation(LinearEquation::dlog(x, g, h)).unwrap();
-        rel.add_equation(LinearEquation::new(vec![(x, t), (x, G1::zero())], t))
+        rel.add_equation(LinearEquation::new(vec![(x, t), (x, G1::IDENTITY)], t))
             .unwrap();
         assert_eq!(rel.elements(), [t, h]);
-        let one = Fr::one();
+        let one = Fr::ONE;
         assert_eq!(
             rel.equations(),
             [
@@ -1373,7 +1451,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(rel.element(0), Some(G1::zero()));
+        assert_eq!(rel.element(0), Some(G1::IDENTITY));
         assert_eq!(rel.element(1), Some(g));
         assert_eq!(rel.element(4), None);
         // the value form gives the equations back
@@ -1385,9 +1463,9 @@ mod tests {
     #[test]
     fn serialization_follows_section_3_6() {
         let mut rng = StdRng::seed_from_u64(0x5e1c);
-        let g = G1::generator();
-        let x = Fr::rand(&mut rng);
-        let h = g * Fr::rand(&mut rng);
+        let g = G1::GENERATOR;
+        let x = Fr::uniform(&mut rng);
+        let h = g * Fr::uniform(&mut rng);
         let (big_x, big_y) = (g * x, h * x);
         let mut rel = GroupRelation::<G1>::new();
         let var = rel.alloc_scalar();
@@ -1399,7 +1477,7 @@ mod tests {
         assert_eq!(rel.validate(), Ok(()));
         assert!(rel.is_satisfied_by(&[x]));
 
-        let one = scalar_to_bytes(&Fr::one());
+        let one = scalar_to_bytes(&Fr::ONE);
         let expected = [
             le4(2),
             le4(1),
@@ -1431,7 +1509,7 @@ mod tests {
 
     #[test]
     fn invalid_instances_are_refused() {
-        let g = G1::generator();
+        let g = G1::GENERATOR;
         let h = g * Fr::from(3u64);
         // check 3: a declared element that no equation uses
         let mut rel = GroupRelation::<G1>::new();
@@ -1440,7 +1518,7 @@ mod tests {
         rel.add_equation(LinearEquation::dlog(x, h, h)).unwrap();
         assert_eq!(rel.validate(), Err(Error::InvalidInstance(UNUSED)));
         // check 2: an index beyond the elements, from the wire (one element follows, index 3)
-        let one = scalar_to_bytes(&Fr::one());
+        let one = scalar_to_bytes(&Fr::ONE);
         let bytes = [
             le4(1),
             le4(1),
@@ -1491,9 +1569,9 @@ mod tests {
     /// With them, it has the extension's layout of the module docs.
     #[test]
     fn pairing_relations_serialize_as_documented() {
-        let g = G1::generator();
+        let g = G1::GENERATOR;
         let (p, t) = (g * Fr::from(5u64), g * Fr::from(15u64));
-        let q = G2::generator() * Fr::from(7u64);
+        let q = G2::GENERATOR * Fr::from(7u64);
         let mut single = GroupRelation::<G1>::new();
         let mut pairing = PairingRelation::<Bls12_381>::new();
         let (x, y) = (single.alloc_scalar(), pairing.alloc_scalar());
@@ -1508,16 +1586,16 @@ mod tests {
         assert_eq!(pairing.suite_id(), single.suite_id());
 
         // one G_T equation: e(t, g̃) = x · e(p, q) − e(p, g̃)·0, written with a coefficient
-        let minus = -Fr::one();
+        let minus = -Fr::ONE;
         pairing
             .add_gt(GtEquation {
-                image: vec![(t, G2::generator(), Fr::one())],
+                image: vec![(t, G2::GENERATOR, Fr::ONE)],
                 terms: vec![(x, p, q, Fr::from(3u64)), (x, t, q, minus)],
             })
             .unwrap();
         assert!(!pairing.is_g1_only());
         assert_eq!(pairing.validate(), Ok(()));
-        let one = scalar_to_bytes(&Fr::one());
+        let one = scalar_to_bytes(&Fr::ONE);
         let expected = [
             // the G_1 equation: t = x · p (t is G_1 index 2, p index 3)
             le4(1),
@@ -1566,12 +1644,123 @@ mod tests {
         assert_eq!(bytes.len(), 48 + 576);
     }
 
+    /// The commitment of a prover (`evaluate`, constant time) and the recomputation of a verifier
+    /// (`recompute_commitment`, variable time) are `φ(z) − c·Y` as a naive evaluation computes
+    /// it, term by term and with one pairing per pair: also where `G_T` pairs share their `G_2`
+    /// element (combined on the `G_1` side), with the identity on either side of a pair, and with
+    /// image coefficients `±1` (added without a multiplication) and others.
+    #[test]
+    fn evaluations_are_the_sums_of_the_products() {
+        let mut rng = StdRng::seed_from_u64(0x5e1a);
+        let p: Vec<G1> = (0..4).map(|_| G1::uniform(&mut rng)).collect();
+        let q: Vec<G2> = (0..3).map(|_| G2::uniform(&mut rng)).collect();
+        let (g2, one, minus) = (G2::GENERATOR, Fr::ONE, -Fr::ONE);
+        let five = Fr::from(5u64);
+        let mut rel = PairingRelation::<Bls12_381>::new();
+        let v = rel.alloc_scalars(3);
+        let g1_equation = LinearEquation {
+            image: vec![(p[0], one), (p[1], minus), (p[2], five)],
+            terms: vec![
+                (v[0], p[1], one),
+                (v[1], p[2], Fr::from(3u64)),
+                (v[0], G1::IDENTITY, one),
+                (v[2], p[3], minus),
+            ],
+        };
+        rel.add_g1(g1_equation.clone()).unwrap();
+        rel.add_g2(LinearEquation {
+            image: vec![(q[0], one)],
+            terms: vec![(v[1], q[1], one), (v[2], q[2], Fr::from(7u64))],
+        })
+        .unwrap();
+        rel.add_gt(GtEquation {
+            image: vec![
+                (p[0], q[0], one),
+                (p[1], g2, minus),
+                (G1::IDENTITY, q[1], one),
+                (p[2], q[0], Fr::from(9u64)),
+            ],
+            terms: vec![
+                (v[0], p[1], q[0], one),
+                (v[1], p[2], q[0], Fr::from(2u64)),
+                (v[2], p[3], q[1], one),
+                (v[0], p[2], G2::IDENTITY, one),
+                (v[1], p[3], g2, minus),
+                (v[2], p[0], q[0], five),
+            ],
+        })
+        .unwrap();
+        assert_eq!(rel.validate(), Ok(()));
+
+        let naive = |c: Fr, z: &[Fr]| {
+            let g1: Vec<G1> = rel
+                .g1_linear_equations()
+                .iter()
+                .map(|eq| {
+                    let terms: G1 = eq.terms.iter().map(|(x, b, k)| *b * (*k * z[x.0])).sum();
+                    let image: G1 = eq.image.iter().map(|(a, k)| *a * (*k * c)).sum();
+                    terms - image
+                })
+                .collect();
+            let g2: Vec<G2> = rel
+                .g2_linear_equations()
+                .iter()
+                .map(|eq| {
+                    let terms: G2 = eq.terms.iter().map(|(x, b, k)| *b * (*k * z[x.0])).sum();
+                    let image: G2 = eq.image.iter().map(|(a, k)| *a * (*k * c)).sum();
+                    terms - image
+                })
+                .collect();
+            let e = |a: &G1, b: &G2| Bls12_381::pairing(a, b);
+            let gt: Vec<_> = rel
+                .gt_linear_equations()
+                .iter()
+                .map(|eq| {
+                    let terms: Gt = eq
+                        .terms
+                        .iter()
+                        .map(|(x, a, b, k)| e(a, b) * (*k * z[x.0]))
+                        .sum();
+                    let image: Gt = eq.image.iter().map(|(a, b, k)| e(a, b) * (*k * c)).sum();
+                    terms - image
+                })
+                .collect();
+            (g1, g2, gt)
+        };
+
+        for _ in 0..3 {
+            let z: Vec<Fr> = (0..3).map(|_| Fr::uniform(&mut rng)).collect();
+            let c = Fr::uniform(&mut rng);
+            let image = rel.evaluate(&z).unwrap();
+            assert_eq!((image.g1, image.g2, image.gt), naive(Fr::ZERO, &z));
+            let image = rel.recompute_commitment(&c, &z).unwrap();
+            assert_eq!((image.g1, image.g2, image.gt), naive(c, &z));
+            // c = −1 turns the image coefficients ±1 around
+            let image = rel.recompute_commitment(&minus, &z).unwrap();
+            assert_eq!((image.g1, image.g2, image.gt), naive(minus, &z));
+        }
+
+        // a relation over one group: the same G_1 equation, and the by-value helpers
+        let mut single = GroupRelation::<G1>::new();
+        let w = single.alloc_scalars(3);
+        assert_eq!(w, v);
+        single.add_equation(g1_equation.clone()).unwrap();
+        let z: Vec<Fr> = (0..3).map(|_| Fr::uniform(&mut rng)).collect();
+        let c = Fr::uniform(&mut rng);
+        let (g1, _, _) = naive(c, &z);
+        assert_eq!(single.recompute_commitment(&c, &z).unwrap(), g1);
+        let (g1, _, _) = naive(Fr::ZERO, &z);
+        assert_eq!(single.evaluate(&z).unwrap(), g1);
+        assert_eq!(g1_equation.evaluate(&z).unwrap(), g1[0]);
+        assert_eq!(g1_equation.image_value(), p[0] - p[1] + p[2] * five,);
+    }
+
     /// The statement is bound to its shape, to every element, to the variable of each term and
     /// to the pairing preimages: different relations, different instances.
     #[test]
     fn instance_encoding_separates_statements() {
         let enc = |rel: &PairingRelation<Bls12_381>| rel.serialize_instance().unwrap();
-        let g = G1::generator();
+        let g = G1::GENERATOR;
         let p = g * Fr::from(2u64);
 
         // one equation with two terms vs two equations with one term each
@@ -1596,7 +1785,7 @@ mod tests {
         assert_ne!(enc(&r6), enc(&r7));
 
         // the same G_T value from different preimages: e(2P, Q) = e(P, 2Q)
-        let q = G2::generator() * Fr::from(3u64);
+        let q = G2::GENERATOR * Fr::from(3u64);
         let gt = |pq: (G1, G2)| {
             let mut rel = PairingRelation::<Bls12_381>::new();
             let x = rel.alloc_scalar();

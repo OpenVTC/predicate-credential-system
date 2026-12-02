@@ -64,8 +64,8 @@
 //!
 //! None of the following is a claim of the paper.
 //!
-//! * **Degenerate parameters.** `pp_Tag` is the generator `g_1`, and the element decoders of
-//!   arkworks accept the identity (see [`crate::serialization`]). With `g_1 = 1` every "tag"
+//! * **Degenerate parameters.** `pp_Tag` is the generator `g_1`, and the element decoders accept
+//!   the identity (see [`crate::serialization`]). With `g_1 = 1` every "tag"
 //!   would be `1`, and the clause `(K+x)·t = 1` would be satisfied by the public value `K = −x`
 //!   for EVERY `t`: `R_Tag` would be vacuous. There are three lines of defence.
 //!
@@ -79,8 +79,9 @@
 //!      (non-degeneracy is a check of the verifier, "never a property of decoding"): that
 //!      convention is about the values of a statement (`t ≠ 1`, ...), whose checks stay in the
 //!      verifiers, while the identity is not a generator and hence no `pp_Tag` at all.
-//!   2. Decoding WITHOUT validation (`deserialize_*_unchecked`) checks nothing, here as
-//!      everywhere in arkworks. For an instance obtained that way [`DY::is_well_formed`]
+//!   2. Decoding WITHOUT validation (`deserialize_*_unchecked`) checks nothing, here as for
+//!      every element ([`crate::curve`]: the subgroup check is skipped as well). For an instance
+//!      obtained that way [`DY::is_well_formed`]
 //!      tells, and generic code, which cannot see an inherent method, asks the same question
 //!      through the hook [`ProtocolTag::is_well_formed`], which
 //!      [`Protocol::setup`](crate::pcreds::Protocol::setup) and
@@ -105,8 +106,8 @@
 //! # Example
 //!
 //! ```
-//! use ark_bls12_381::{Fr, G1Projective as G1};
 //! use predicate_credential_system::{
+//!     curve::{G1Projective as G1, Scalar as Fr},
 //!     hash::{bls12_381::G1Hasher, Transcript},
 //!     kiprf::{prove_tag, verify_tag, KIPRF, ProtocolTag, DY},
 //! };
@@ -135,16 +136,16 @@
 
 use core::{fmt, marker::PhantomData};
 
-use ark_ec::PrimeGroup;
-use ark_ff::{Field, UniformRand};
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
     Write,
 };
-use ark_std::rand::{CryptoRng, RngCore};
+use ff::Field as _;
+use rand_core::{CryptoRng, RngCore};
 
 use super::{KIPRF, ProtocolTag, SigmaFriendlyKIPRF};
 use crate::{
+    curve::{PrimeGroup, ScalarField, read_element, write_element},
     error::Error,
     hash::HashToGroup,
     sigma::{LinearEquation, ScalarVar},
@@ -207,7 +208,7 @@ impl<G: PrimeGroup, H> DY<G, H> {
     /// # Errors
     /// [`Error::DegenerateInput`] if `g` is the identity, which generates nothing.
     pub fn with_generator(g: G) -> Result<Self, Error> {
-        if g.is_zero() {
+        if bool::from(g.is_identity()) {
             return Err(Error::DegenerateInput("g_1 of Tag_DY"));
         }
         Ok(Self {
@@ -234,7 +235,7 @@ impl<G: PrimeGroup, H> DY<G, H> {
     /// Generic code reaches the same check as [`ProtocolTag::is_well_formed`].
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        !self.g.is_zero()
+        !bool::from(self.g.is_identity())
     }
 
     /// `Err` for the identity in the place of `g_1`.
@@ -266,9 +267,9 @@ impl<G: PrimeGroup, H> Default for DY<G, H> {
     }
 }
 
-// The impls below replace the derives and accept exactly what the derived ones would, MINUS the
-// identity in the place of `g_1` (module docs, "Degenerate parameters"). arkworks validates on
-// two paths, and both are covered:
+// The impls below accept exactly the encodings of valid elements of `G`, MINUS the identity in the
+// place of `g_1` (module docs, "Degenerate parameters"). `ark-serialize` validates on two paths,
+// and both are covered:
 //
 // * `deserialize_with_mode(.., Validate::Yes)`: the direct path, and the path of every structure
 //   with a derived decoder, which passes its own mode on to its fields and runs no check
@@ -281,38 +282,41 @@ impl<G: PrimeGroup, H> CanonicalSerialize for DY<G, H> {
     fn serialize_with_mode<W: Write>(
         &self,
         writer: W,
-        compress: Compress,
+        _compress: Compress,
     ) -> Result<(), SerializationError> {
-        self.g.serialize_with_mode(writer, compress)
+        write_element(&self.g, writer)
     }
 
-    fn serialized_size(&self, compress: Compress) -> usize {
-        self.g.serialized_size(compress)
+    fn serialized_size(&self, _compress: Compress) -> usize {
+        G::ENCODED_LEN
     }
 }
 
-/// Validity of a decoded `pp_Tag`: `g_1` is a valid element of `G` (the element's own check)
-/// and is not the identity. Implementation note (module docs, "Degenerate parameters").
+/// Validity of a decoded `pp_Tag`: `g_1` is a valid element of `G` (on the curve, in the subgroup
+/// of order `p`) and is not the identity. Implementation note (module docs, "Degenerate
+/// parameters").
 impl<G: PrimeGroup, H> Valid for DY<G, H> {
     fn check(&self) -> Result<(), SerializationError> {
-        self.g.check()?;
+        if !self.g.is_valid() {
+            return Err(SerializationError::InvalidData);
+        }
         self.check_generator()
     }
 }
 
-/// Decodes `g_1`, with the mode passed on to the element decoder. With [`Validate::Yes`] (in
-/// particular through [`crate::serialization::from_bytes`]) the identity is rejected with
-/// [`SerializationError::InvalidData`]; with [`Validate::No`] the instance is not checked, which
-/// is the contract of the `*_unchecked` decoders of arkworks. Adds no panic to the element
-/// decoder. Implementation note (module docs, "Degenerate parameters").
+/// Decodes `g_1`, with the mode passed on to the element decoder ([`crate::curve`]). With
+/// [`Validate::Yes`] (in particular through [`crate::serialization::from_bytes`]) the identity is
+/// rejected with [`SerializationError::InvalidData`]. With [`Validate::No`] the instance is not
+/// checked, which is the contract of the `*_unchecked` decoders of `ark-serialize`. Adds no panic
+/// to the element decoder. Implementation note (module docs, "Degenerate parameters").
 impl<G: PrimeGroup, H> CanonicalDeserialize for DY<G, H> {
     fn deserialize_with_mode<R: Read>(
         reader: R,
-        compress: Compress,
+        _compress: Compress,
         validate: Validate,
     ) -> Result<Self, SerializationError> {
         let tag = Self {
-            g: G::deserialize_with_mode(reader, compress, validate)?,
+            g: read_element(reader, validate)?,
             _hasher: PhantomData,
         };
         if validate == Validate::Yes {
@@ -323,8 +327,8 @@ impl<G: PrimeGroup, H> CanonicalDeserialize for DY<G, H> {
 }
 
 impl<G: PrimeGroup, H> KIPRF for DY<G, H> {
-    type Key = G::ScalarField;
-    type Input = G::ScalarField;
+    type Key = G::Scalar;
+    type Input = G::Scalar;
     type Output = G;
 
     /// `TagKeyGen` (box `Tag_DY`): step 1, `K ← Z_p`; step 2, return `K`.
@@ -332,7 +336,7 @@ impl<G: PrimeGroup, H> KIPRF for DY<G, H> {
     /// The key space is all of `Z_p`, zero included (unlike `Tag_DDH`). Whether the evaluations
     /// a protocol needs are defined under `K` is for that protocol to check (`Register`).
     fn keygen<R: RngCore + CryptoRng + ?Sized>(&self, rng: &mut R) -> Self::Key {
-        G::ScalarField::rand(rng)
+        G::Scalar::uniform(rng)
     }
 
     /// `TagEval(K, x)` (box `Tag_DY`): step 1, if `K + x = 0` return `⊥`; step 2, return
@@ -340,7 +344,8 @@ impl<G: PrimeGroup, H> KIPRF for DY<G, H> {
     ///
     /// For a well-formed instance the result is `None` exactly at `x = −K`, and never the
     /// identity (`1/(K+x) ≠ 0` and `g_1` has order `p`). Never panics: the inversion is
-    /// `Field::inverse`, which is `None` exactly at zero (field DIVISION by zero would panic).
+    /// `Field::invert`, which is `None` exactly at zero. It runs in constant time, and whether
+    /// it is `None` reveals only whether `K + x = 0`.
     ///
     /// Implementation note: `None` at every point for a degenerate instance (`g_1 = 1`, which
     /// only unvalidated decoding produces), whose "tag" would be the identity, outside the range
@@ -350,7 +355,7 @@ impl<G: PrimeGroup, H> KIPRF for DY<G, H> {
             return None;
         }
         // 1. if K + x = 0 return ⊥
-        let exponent = (*key + *input).inverse()?;
+        let exponent: G::Scalar = Option::from((*key + *input).invert())?;
         // 2. return g_1^{1/(K+x)}
         Some(self.g * exponent)
     }
@@ -366,8 +371,8 @@ impl<G: PrimeGroup, H> SigmaFriendlyKIPRF for DY<G, H> {
     /// only unvalidated decoding produces), under which the clause `t^K = g_1 t^{-x}` is
     /// satisfied by the public value `K = −x` whatever `t` is (module docs, "Degenerate
     /// parameters"). The verifier's protection does not rest on how the instance was decoded.
-    fn valid_tag(&self, tag: &G, _input: &G::ScalarField) -> bool {
-        self.is_well_formed() && !tag.is_zero()
+    fn valid_tag(&self, tag: &G, _input: &G::Scalar) -> bool {
+        self.is_well_formed() && !bool::from(tag.is_identity())
     }
 
     /// `R_Tag_DY` as ONE linear equation (Lemma on `Tag_DY`, "Proof friendliness"):
@@ -380,13 +385,8 @@ impl<G: PrimeGroup, H> SigmaFriendlyKIPRF for DY<G, H> {
     ///
     /// The base is the instance-dependent tag itself. For `t = 1` the equation reads `1 = g_1`
     /// and no scalar satisfies it. For `t ≠ 1` exactly one does, and it has `K + x ≠ 0`.
-    fn tag_equations(
-        &self,
-        key: ScalarVar,
-        tag: &G,
-        input: &G::ScalarField,
-    ) -> Vec<LinearEquation<G>> {
-        let one = G::ScalarField::ONE;
+    fn tag_equations(&self, key: ScalarVar, tag: &G, input: &G::Scalar) -> Vec<LinearEquation<G>> {
+        let one = G::Scalar::ONE;
         vec![LinearEquation {
             image: vec![(self.g, one), (*tag, -*input)],
             terms: vec![(key, *tag, one)],
@@ -412,8 +412,9 @@ impl<G: PrimeGroup, H: HashToGroup<G>> ProtocolTag<G> for DY<G, H> {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fr, G1Projective};
-    use ark_ff::{BigInteger, One, PrimeField, Zero};
+    use ff::Field;
+
+    use crate::curve::{G1Affine, G1Projective, G2Projective, Gt, Scalar as Fr, WireScalar};
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
@@ -429,26 +430,38 @@ mod tests {
 
     const DOMAIN: &[u8] = b"tag-dy-unit-tests";
 
-    /// The standard-generator instance (the algebraic tests compare with `g_1 = G1::generator()`)
+    /// The standard-generator instance (the algebraic tests compare with `g_1 = G1::GENERATOR`)
     /// and the identifier point `x_0` of the test deployment.
     fn setup() -> (Tag, Fr) {
         (Tag::new(), point(DOMAIN))
     }
 
     /// A fixed point of the test deployment `domain`, standing for an identifier point.
-    fn point<F: PrimeField>(domain: &[u8]) -> F {
+    fn point<F: ScalarField>(domain: &[u8]) -> F {
         let mut transcript = Transcript::new(b"/TEST-POINT");
         transcript.append_bytes(b"deployment", domain);
         transcript.challenge_scalar()
+    }
+
+    /// `p − 2` as little-endian 64-bit limbs, Fermat's exponent of the inverse.
+    fn p_minus_2() -> [u64; 4] {
+        let be = Fr::modulus_be();
+        let mut limbs = [0u64; 4];
+        for (limb, chunk) in limbs.iter_mut().zip(be.rchunks(8)) {
+            *limb = u64::from_be_bytes(chunk.try_into().unwrap());
+        }
+        // the low limb of p is 0xffffffff00000001: no borrow
+        limbs[0] -= 2;
+        limbs
     }
 
     /// A degenerate instance (`g_1 = 1`). The only way to one is decoding WITHOUT validation;
     /// validated decoding rejects the encoding (see
     /// `validated_decoding_rejects_the_identity_generator`).
     fn degenerate() -> Tag {
-        let bytes = G1::zero().to_bytes().unwrap();
+        let bytes = G1::IDENTITY.encoded();
         let tag = Tag::deserialize_compressed_unchecked(&bytes[..]).unwrap();
-        assert!(tag.generator().is_zero());
+        assert!(bool::from(tag.generator().is_identity()));
         tag
     }
 
@@ -490,7 +503,7 @@ mod tests {
             }
         }
 
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), ark_std::rand::Error> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
             self.fill_bytes(dest);
             Ok(())
         }
@@ -505,7 +518,7 @@ mod tests {
     fn evaluation_is_deterministic_and_is_the_inverse_exponent() {
         let mut rng = StdRng::seed_from_u64(0xd701);
         let (tag, _) = setup();
-        let (key, s) = (tag.keygen(&mut rng), Fr::rand(&mut rng));
+        let (key, s) = (tag.keygen(&mut rng), Fr::uniform(&mut rng));
         let t = tag.eval(&key, &s).unwrap();
         assert_eq!(tag.eval(&key, &s).unwrap(), t);
         // an independently constructed instance is the same function
@@ -514,17 +527,15 @@ mod tests {
         assert_eq!(again.eval(&key, &s).unwrap(), t);
         // it is g_1^{1/(K+s)}: (K+s)·T = g_1, and the exponent is the inverse of K + s, here
         // computed another way (Fermat: x^{p−2})
-        assert_eq!(t * (key + s), G1::generator());
-        let mut p_minus_2 = Fr::MODULUS;
-        assert!(!p_minus_2.sub_with_borrow(&2u64.into()));
-        assert_eq!(t, G1::generator() * (key + s).pow(p_minus_2));
+        assert_eq!(t * (key + s), G1::GENERATOR);
+        assert_eq!(t, G1::GENERATOR * (key + s).pow_vartime(&p_minus_2()));
         // only K + s matters ...
-        assert_eq!(tag.eval(&(key + Fr::one()), &(s - Fr::one())).unwrap(), t);
+        assert_eq!(tag.eval(&(key + Fr::ONE), &(s - Fr::ONE)).unwrap(), t);
         // ... so another point, or another key, gives another tag
-        assert_ne!(tag.eval(&key, &(s + Fr::one())).unwrap(), t);
-        assert_ne!(tag.eval(&(key + Fr::one()), &s).unwrap(), t);
+        assert_ne!(tag.eval(&key, &(s + Fr::ONE)).unwrap(), t);
+        assert_ne!(tag.eval(&(key + Fr::ONE), &s).unwrap(), t);
         // K + s = 1: the tag is the generator itself
-        assert_eq!(tag.eval(&key, &(Fr::one() - key)).unwrap(), G1::generator());
+        assert_eq!(tag.eval(&key, &(Fr::ONE - key)).unwrap(), G1::GENERATOR);
     }
 
     /// The key-dependent domain `X_K = Z_p \ {−K}`: `⊥` at `s = −K` and nowhere else.
@@ -534,34 +545,34 @@ mod tests {
         let (tag, x0) = setup();
         let mut keys: Vec<Fr> = (0..8).map(|_| tag.keygen(&mut rng)).collect();
         // edge keys: zero IS a key; the key whose undefined point is x_0
-        keys.extend([Fr::zero(), Fr::one(), -Fr::one(), -x0]);
+        keys.extend([Fr::ZERO, Fr::ONE, -Fr::ONE, -x0]);
         for key in &keys {
             assert_eq!(tag.eval(key, &-*key), None);
             // a window of points around −K, and points far away from it
             for d in 1u64..=8 {
                 for s in [-*key + Fr::from(d), -*key - Fr::from(d)] {
                     let t = tag.eval(key, &s).expect("K + s ≠ 0");
-                    assert!(!t.is_zero());
-                    assert_eq!(t * (*key + s), G1::generator());
+                    assert!(!bool::from(t.is_identity()));
+                    assert_eq!(t * (*key + s), G1::GENERATOR);
                 }
             }
             for _ in 0..4 {
-                let s = Fr::rand(&mut rng);
+                let s = Fr::uniform(&mut rng);
                 assert_ne!(s, -*key);
                 assert!(tag.eval(key, &s).is_some());
             }
         }
         // K = 0: undefined at s = 0 only, and Tag(0, s) = g_1^{1/s}
-        assert_eq!(tag.eval(&Fr::zero(), &Fr::zero()), None);
-        let s = Fr::rand(&mut rng);
+        assert_eq!(tag.eval(&Fr::ZERO, &Fr::ZERO), None);
+        let s = Fr::uniform(&mut rng);
         assert_eq!(
-            tag.eval(&Fr::zero(), &s).unwrap(),
-            G1::generator() * s.inverse().unwrap()
+            tag.eval(&Fr::ZERO, &s).unwrap(),
+            G1::GENERATOR * s.invert().unwrap()
         );
         // s = 0: undefined for K = 0 only, and Tag(K, 0) = g_1^{1/K}
         assert_eq!(
-            tag.eval(&keys[0], &Fr::zero()).unwrap(),
-            G1::generator() * keys[0].inverse().unwrap()
+            tag.eval(&keys[0], &Fr::ZERO).unwrap(),
+            G1::GENERATOR * keys[0].invert().unwrap()
         );
         // the key −x_0 has no identifier
         assert_eq!(tag.eval(&-x0, &x0), None);
@@ -573,19 +584,21 @@ mod tests {
     fn zero_is_a_key_and_keygen_returns_it() {
         let (tag, _) = setup();
         // control: with this RNG a plain field sample is zero
-        assert!(Fr::rand(&mut ZerosThen::new(4, 0xd703)).is_zero());
+        assert!(bool::from(
+            Fr::uniform(&mut ZerosThen::new(4, 0xd703)).is_zero()
+        ));
         let key = tag.keygen(&mut ZerosThen::new(4, 0xd703));
-        assert!(key.is_zero());
+        assert!(bool::from(key.is_zero()));
         // keys are fresh field samples: nothing but the RNG output is consumed
         let mut rng = ZerosThen::new(4, 0xd703);
         let mut reference = ZerosThen::new(4, 0xd703);
         for _ in 0..4 {
-            assert_eq!(tag.keygen(&mut rng), Fr::rand(&mut reference));
+            assert_eq!(tag.keygen(&mut rng), Fr::uniform(&mut reference));
         }
         // and the zero key is a working key
         let s = Fr::from(5u64);
         let t = tag.eval(&key, &s).unwrap();
-        assert_eq!(t * s, G1::generator());
+        assert_eq!(t * s, G1::GENERATOR);
         assert!(tag.valid_tag(&t, &s));
     }
 
@@ -599,7 +612,7 @@ mod tests {
         let rng: &mut dyn DynRng = &mut std_rng;
         let (tag, _) = setup();
         let key = tag.keygen(rng);
-        assert_eq!(key, Fr::rand(&mut StdRng::seed_from_u64(0xd704)));
+        assert_eq!(key, Fr::uniform(&mut StdRng::seed_from_u64(0xd704)));
         let s = Fr::from(3u64);
         let t = tag.eval(&key, &s).unwrap();
         let proof = prove_tag(&tag, &key, &t, &s, b"ctx", rng).unwrap();
@@ -616,12 +629,12 @@ mod tests {
     fn key_injectivity_on_samples() {
         let mut rng = StdRng::seed_from_u64(0xd705);
         let (tag, x0) = setup();
-        let s = Fr::rand(&mut rng);
+        let s = Fr::uniform(&mut rng);
         let mut keys: Vec<Fr> = (0..24).map(|_| tag.keygen(&mut rng)).collect();
         // edge keys, a pair of neighbours, and the keys that are undefined at the points below
-        keys.extend([Fr::zero(), Fr::one(), -Fr::one(), keys[0] + Fr::one()]);
+        keys.extend([Fr::ZERO, Fr::ONE, -Fr::ONE, keys[0] + Fr::ONE]);
         keys.extend([-s, -x0]);
-        for (point, undefined) in [(s, -s), (x0, -x0), (Fr::zero(), Fr::zero())] {
+        for (point, undefined) in [(s, -s), (x0, -x0), (Fr::ZERO, Fr::ZERO)] {
             let defined: Vec<(Fr, G1)> = keys
                 .iter()
                 .filter_map(|k| tag.eval(k, &point).map(|t| (*k, t)))
@@ -647,15 +660,15 @@ mod tests {
         let (tag, _) = setup();
         let g = *tag.generator();
         // g_1 ≠ 1 and p·g_1 = 1 with p prime: the order of g_1 is exactly p
-        assert!(!g.is_zero());
-        assert!(g.mul_bigint(Fr::MODULUS).is_zero());
+        assert!(!bool::from(g.is_identity()));
+        assert!(bool::from(G1Affine::from(g).is_torsion_free()));
         for _ in 0..8 {
-            let (k1, s) = (tag.keygen(&mut rng), Fr::rand(&mut rng));
-            for k2 in [tag.keygen(&mut rng), k1 + Fr::one(), -k1, Fr::zero()] {
+            let (k1, s) = (tag.keygen(&mut rng), Fr::uniform(&mut rng));
+            for k2 in [tag.keygen(&mut rng), k1 + Fr::ONE, -k1, Fr::ZERO] {
                 assert_ne!(k1, k2);
                 let (t1, t2) = (tag.eval(&k1, &s).unwrap(), tag.eval(&k2, &s).unwrap());
-                let coefficient = (k2 - k1) * ((k1 + s) * (k2 + s)).inverse().unwrap();
-                assert!(!coefficient.is_zero());
+                let coefficient = (k2 - k1) * ((k1 + s) * (k2 + s)).invert().unwrap();
+                assert!(!bool::from(coefficient.is_zero()));
                 assert_eq!(t1 - t2, g * coefficient);
                 assert_ne!(t1, t2);
                 // the same fact seen from one tag: only ITS key inverts it back to g_1
@@ -671,22 +684,22 @@ mod tests {
     fn valid_tag_rejects_exactly_the_identity() {
         let mut rng = StdRng::seed_from_u64(0xd707);
         let (tag, x0) = setup();
-        let s = Fr::rand(&mut rng);
-        for point in [s, x0, Fr::zero()] {
-            assert!(!tag.valid_tag(&G1::zero(), &point));
+        let s = Fr::uniform(&mut rng);
+        for point in [s, x0, Fr::ZERO] {
+            assert!(!tag.valid_tag(&G1::IDENTITY, &point));
         }
         // every honestly generated, defined tag is admissible (it is never the identity) ...
         for _ in 0..16 {
             let key = tag.keygen(&mut rng);
             let t = tag.eval(&key, &s).unwrap();
-            assert!(!t.is_zero());
+            assert!(!bool::from(t.is_identity()));
             assert!(tag.valid_tag(&t, &s));
         }
         // ... and so is any other non-identity element: T = g_1^t is the tag of K = 1/t − s
-        let t = Fr::rand(&mut rng);
-        let element = G1::generator() * t;
+        let t = Fr::uniform(&mut rng);
+        let element = G1::GENERATOR * t;
         assert!(tag.valid_tag(&element, &s));
-        let key = t.inverse().unwrap() - s;
+        let key = t.invert().unwrap() - s;
         assert_eq!(tag.eval(&key, &s).unwrap(), element);
     }
 
@@ -700,23 +713,23 @@ mod tests {
     fn valid_tag_admits_the_generator_its_negative_and_their_neighbours() {
         let mut rng = StdRng::seed_from_u64(0xd71a);
         let (tag, x0) = setup();
-        let h = G1::generator() * Fr::from(7u64);
-        let other = Tag::from_bytes(&h.to_bytes().unwrap()).unwrap();
+        let h = G1::GENERATOR * Fr::from(7u64);
+        let other = Tag::from_bytes(&h.encoded()).unwrap();
         let two = Fr::from(2u64);
-        let half = two.inverse().unwrap();
-        for s in [Fr::rand(&mut rng), Fr::zero(), Fr::one(), x0] {
+        let half = two.invert().unwrap();
+        for s in [Fr::uniform(&mut rng), Fr::ZERO, Fr::ONE, x0] {
             // K + s = e, hence T = g_1^{1/e}
             for (e, exponent) in [
-                (Fr::one(), Fr::one()),
-                (-Fr::one(), -Fr::one()),
+                (Fr::ONE, Fr::ONE),
+                (-Fr::ONE, -Fr::ONE),
                 (two, half),
                 (-two, -half),
                 (half, two),
                 (-half, -two),
             ] {
-                assert_eq!(e * exponent, Fr::one());
+                assert_eq!(e * exponent, Fr::ONE);
                 let key = e - s;
-                for (instance, generator) in [(&tag, G1::generator()), (&other, h)] {
+                for (instance, generator) in [(&tag, G1::GENERATOR), (&other, h)] {
                     let expected = generator * exponent;
                     let t = instance.eval(&key, &s).unwrap();
                     assert_eq!(t, expected);
@@ -727,8 +740,8 @@ mod tests {
             }
             // under h, the standard generator and its negative are the tags of K + s = ±7
             for (t, e) in [
-                (G1::generator(), Fr::from(7u64)),
-                (-G1::generator(), -Fr::from(7u64)),
+                (G1::GENERATOR, Fr::from(7u64)),
+                (-G1::GENERATOR, -Fr::from(7u64)),
             ] {
                 let key = e - s;
                 assert_eq!(other.eval(&key, &s).unwrap(), t);
@@ -744,10 +757,10 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xd708);
         let (tag, x0) = setup();
         for (key, s) in [
-            (tag.keygen(&mut rng), Fr::rand(&mut rng)),
+            (tag.keygen(&mut rng), Fr::uniform(&mut rng)),
             (tag.keygen(&mut rng), x0),
-            (tag.keygen(&mut rng), Fr::zero()),
-            (Fr::zero(), Fr::rand(&mut rng)),
+            (tag.keygen(&mut rng), Fr::ZERO),
+            (Fr::ZERO, Fr::uniform(&mut rng)),
         ] {
             let t = tag.eval(&key, &s).unwrap();
             let (rel, var) = tag_relation(&tag, &t, &s).unwrap();
@@ -757,25 +770,25 @@ mod tests {
             assert_eq!(
                 rel.linear_equations(),
                 [LinearEquation {
-                    image: vec![(G1::generator(), Fr::one()), (t, -s)],
-                    terms: vec![(var, t, Fr::one())],
+                    image: vec![(G1::GENERATOR, Fr::ONE), (t, -s)],
+                    terms: vec![(var, t, Fr::ONE)],
                 }]
             );
             assert_eq!(
                 rel.linear_equations()[0].image_value(),
-                G1::generator() - t * s
+                G1::GENERATOR - t * s
             );
             assert!(rel.is_satisfied_by(&[key]));
             let other = tag.keygen(&mut rng);
             assert_ne!(other, key);
             assert!(!rel.is_satisfied_by(&[other]));
-            assert!(!rel.is_satisfied_by(&[key + Fr::one()]));
-            assert!(!rel.is_satisfied_by(&[key - Fr::one()]));
+            assert!(!rel.is_satisfied_by(&[key + Fr::ONE]));
+            assert!(!rel.is_satisfied_by(&[key - Fr::ONE]));
             // the key that is undefined at s is no solution either
             assert!(!rel.is_satisfied_by(&[-s]));
-            if !key.is_zero() {
+            if !bool::from(key.is_zero()) {
                 assert!(!rel.is_satisfied_by(&[-key]));
-                assert!(!rel.is_satisfied_by(&[Fr::zero()]));
+                assert!(!rel.is_satisfied_by(&[Fr::ZERO]));
             }
             assert!(!rel.is_satisfied_by(&[]));
             assert!(!rel.is_satisfied_by(&[key, key]));
@@ -789,15 +802,9 @@ mod tests {
     fn identity_tag_has_no_witness_and_is_refused() {
         let mut rng = StdRng::seed_from_u64(0xd709);
         let (tag, x0) = setup();
-        let s = Fr::rand(&mut rng);
-        let (rel, _) = tag_relation(&tag, &G1::zero(), &s).unwrap();
-        for k in [
-            Fr::zero(),
-            Fr::one(),
-            -s,
-            Fr::one() - s,
-            tag.keygen(&mut rng),
-        ] {
+        let s = Fr::uniform(&mut rng);
+        let (rel, _) = tag_relation(&tag, &G1::IDENTITY, &s).unwrap();
+        for k in [Fr::ZERO, Fr::ONE, -s, Fr::ONE - s, tag.keygen(&mut rng)] {
             assert!(!rel.is_satisfied_by(&[k]));
             assert_eq!(
                 fiat_shamir::prove(&rel, &[k], b"ctx", &mut rng),
@@ -805,7 +812,7 @@ mod tests {
             );
             // the stand-alone prover stops earlier, at ValidTag
             assert_eq!(
-                prove_tag(&tag, &k, &G1::zero(), &s, b"ctx", &mut rng),
+                prove_tag(&tag, &k, &G1::IDENTITY, &s, b"ctx", &mut rng),
                 Err(Error::InvalidTag)
             );
         }
@@ -814,8 +821,8 @@ mod tests {
         let t = tag.eval(&key, &s).unwrap();
         let proof = prove_tag(&tag, &key, &t, &s, b"ctx", &mut rng).unwrap();
         assert!(verify_tag(&tag, &t, &s, b"ctx", &proof));
-        assert!(!verify_tag(&tag, &G1::zero(), &s, b"ctx", &proof));
-        assert!(!verify_tag(&tag, &G1::zero(), &x0, b"ctx", &proof));
+        assert!(!verify_tag(&tag, &G1::IDENTITY, &s, b"ctx", &proof));
+        assert!(!verify_tag(&tag, &G1::IDENTITY, &x0, b"ctx", &proof));
     }
 
     // ----- the stand-alone proof ---------------------------------------------------------------------
@@ -824,7 +831,7 @@ mod tests {
     fn standalone_proof_verifies_and_is_bound_to_tag_point_and_context() {
         let mut rng = StdRng::seed_from_u64(0xd70a);
         let (tag, x0) = setup();
-        let s = Fr::rand(&mut rng);
+        let s = Fr::uniform(&mut rng);
         let key = tag.keygen(&mut rng);
         let t = tag.eval(&key, &s).unwrap();
 
@@ -838,33 +845,33 @@ mod tests {
         assert!(verify_tag(&tag, &t, &s, b"ctx", &again));
 
         // bound to T ...
-        let t_other = tag.eval(&(key + Fr::one()), &s).unwrap();
+        let t_other = tag.eval(&(key + Fr::ONE), &s).unwrap();
         assert!(!verify_tag(&tag, &t_other, &s, b"ctx", &proof));
         assert!(!verify_tag(&tag, &(t + t), &s, b"ctx", &proof));
         assert!(!verify_tag(&tag, &-t, &s, b"ctx", &proof));
-        assert!(!verify_tag(&tag, &G1::zero(), &s, b"ctx", &proof));
+        assert!(!verify_tag(&tag, &G1::IDENTITY, &s, b"ctx", &proof));
         // ... to s (also when the tag is re-evaluated at the new point) ...
-        let s_other = s + Fr::one();
+        let s_other = s + Fr::ONE;
         assert!(!verify_tag(&tag, &t, &s_other, b"ctx", &proof));
         let t_at_other = tag.eval(&key, &s_other).unwrap();
         assert!(!verify_tag(&tag, &t_at_other, &s_other, b"ctx", &proof));
         assert!(!verify_tag(&tag, &t, &x0, b"ctx", &proof));
         // ... (the same tag IS a tag at the other point, under the key K − 1, which a proof
         // under K says nothing about) ...
-        assert_eq!(tag.eval(&(key - Fr::one()), &s_other).unwrap(), t);
+        assert_eq!(tag.eval(&(key - Fr::ONE), &s_other).unwrap(), t);
         // ... and to the context.
         assert!(!verify_tag(&tag, &t, &s, b"ctx2", &proof));
         assert!(!verify_tag(&tag, &t, &s, b"", &proof));
 
         // mauled and malformed proofs
         let mut bad = proof.clone();
-        bad.responses[0] += Fr::one();
+        bad.responses[0] += Fr::ONE;
         assert!(!verify_tag(&tag, &t, &s, b"ctx", &bad));
         let mut bad = proof.clone();
-        bad.challenge += Fr::one();
+        bad.challenge += Fr::ONE;
         assert!(!verify_tag(&tag, &t, &s, b"ctx", &bad));
         let mut bad = proof.clone();
-        bad.responses.push(Fr::zero());
+        bad.responses.push(Fr::ZERO);
         assert!(!verify_tag(&tag, &t, &s, b"ctx", &bad));
         let empty = FSProof {
             challenge: proof.challenge,
@@ -877,11 +884,11 @@ mod tests {
     fn standalone_prover_refuses_a_wrong_key() {
         let mut rng = StdRng::seed_from_u64(0xd70b);
         let (tag, _) = setup();
-        let s = Fr::rand(&mut rng);
+        let s = Fr::uniform(&mut rng);
         let key = tag.keygen(&mut rng);
         let t = tag.eval(&key, &s).unwrap();
         // another key, a neighbour, the zero key, and the key that is undefined at s
-        for wrong in [tag.keygen(&mut rng), key + Fr::one(), Fr::zero(), -s] {
+        for wrong in [tag.keygen(&mut rng), key + Fr::ONE, Fr::ZERO, -s] {
             assert_ne!(wrong, key);
             assert_eq!(
                 prove_tag(&tag, &wrong, &t, &s, b"ctx", &mut rng),
@@ -906,14 +913,14 @@ mod tests {
         // it is the oracle output under its own suffix, and not the standard generator
         let h = <G1Hasher as HashToGroup<G1>>::new(b"deployment-A").unwrap();
         assert_eq!(*a.generator(), h.hash(GENERATOR_SUFFIX, &[]));
-        assert_ne!(*a.generator(), G1::generator());
+        assert_ne!(*a.generator(), G1::GENERATOR);
         assert_eq!(Tag::derive(b"deployment-A").unwrap(), a);
         // the three constructors agree on what a generator is
         assert_eq!(Tag::with_generator(*a.generator()).unwrap(), a);
         assert_eq!(Tag::new(), Tag::default());
-        assert_eq!(*Tag::new().generator(), G1::generator());
+        assert_eq!(*Tag::new().generator(), G1::GENERATOR);
         assert_eq!(
-            Tag::with_generator(G1::zero()),
+            Tag::with_generator(G1::IDENTITY),
             Err(Error::DegenerateInput("g_1 of Tag_DY"))
         );
     }
@@ -945,10 +952,10 @@ mod tests {
         let bytes = tag.to_bytes().unwrap();
         // pp_Tag = g_1: one compressed G_1 element
         assert_eq!(bytes.len(), 48);
-        assert_eq!(bytes, G1::generator().to_bytes().unwrap());
+        assert_eq!(bytes, G1::GENERATOR.encoded());
         let back = Tag::from_bytes(&bytes).unwrap();
         assert_eq!(back, tag);
-        let (key, s) = (tag.keygen(&mut rng), Fr::rand(&mut rng));
+        let (key, s) = (tag.keygen(&mut rng), Fr::uniform(&mut rng));
         assert_eq!(back.eval(&key, &s), tag.eval(&key, &s));
 
         // trailing bytes, truncation and a non-point are rejected
@@ -958,29 +965,29 @@ mod tests {
         assert!(Tag::from_bytes(&bytes[..47]).is_err());
         assert!(Tag::from_bytes(&[0xff; 48]).is_err());
         // and so is the identity, which is an element but not a generator
-        assert!(Tag::from_bytes(&G1::zero().to_bytes().unwrap()).is_err());
+        assert!(Tag::from_bytes(&G1::IDENTITY.encoded()).is_err());
     }
 
     /// A structure that contains `pp_Tag` and derives its decoder, the way the public parameters
     /// of the credential system do.
     #[derive(Debug, PartialEq, CanonicalSerialize, CanonicalDeserialize)]
     struct Params {
-        x0: Fr,
+        x0: WireScalar<Fr>,
         tag: Tag,
         label: Vec<u8>,
     }
 
     /// Module docs, "Degenerate parameters", first line of defence: VALIDATED decoding rejects
-    /// the identity in the place of `g_1`, on each of the three paths a decoder of arkworks
+    /// the identity in the place of `g_1`, on each of the three paths a decoder of `ark-serialize`
     /// takes: the direct one, the derived decoder of a containing structure (which passes its
     /// mode on and runs no check of its own), and a `Vec` (which decodes its items unvalidated
     /// and then runs `Valid::batch_check`). Unvalidated decoding is what it is.
     #[test]
     fn validated_decoding_rejects_the_identity_generator() {
         let invalid = Error::from(SerializationError::InvalidData);
-        let identity = G1::zero().to_bytes().unwrap();
-        // control: the element decoder itself accepts these bytes (`crate::serialization`)
-        assert!(G1::from_bytes(&identity).unwrap().is_zero());
+        let identity = G1::IDENTITY.encoded();
+        // control: the element decoder itself accepts these bytes (`crate::curve`)
+        assert_eq!(G1::read_encoded(&identity), Some(G1::IDENTITY));
 
         // direct
         assert_eq!(Tag::from_bytes(&identity), Err(invalid.clone()));
@@ -988,15 +995,13 @@ mod tests {
             Tag::deserialize_compressed(&identity[..]),
             Err(SerializationError::InvalidData)
         ));
+        // the uncompressed mode of `ark-serialize` writes the same (compressed) bytes: the wire
+        // format has one encoding
         let mut uncompressed = Vec::new();
-        G1::zero()
+        degenerate()
             .serialize_uncompressed(&mut uncompressed)
             .unwrap();
-        assert!(
-            G1::deserialize_uncompressed(&uncompressed[..])
-                .unwrap()
-                .is_zero()
-        );
+        assert_eq!(uncompressed, identity);
         assert!(matches!(
             Tag::deserialize_uncompressed(&uncompressed[..]),
             Err(SerializationError::InvalidData)
@@ -1017,7 +1022,7 @@ mod tests {
 
         // inside a structure with a derived decoder
         let params = |tag: Tag| Params {
-            x0: Fr::from(3u64),
+            x0: WireScalar(Fr::from(3u64)),
             tag,
             label: b"deployment".to_vec(),
         };
@@ -1046,7 +1051,7 @@ mod tests {
         );
 
         // inside a Vec (the `batch_check` path), at any position
-        let h = Tag::from_bytes(&(G1::generator() * Fr::from(7u64)).to_bytes().unwrap()).unwrap();
+        let h = Tag::from_bytes(&(G1::GENERATOR * Fr::from(7u64)).encoded()).unwrap();
         let good = vec![Tag::new(), h.clone()];
         assert_eq!(
             Vec::<Tag>::from_bytes(&good.to_bytes().unwrap()).unwrap(),
@@ -1064,27 +1069,27 @@ mod tests {
         }
     }
 
-    /// The hand-written decoder must not lose what the derived one did: the group element is
-    /// still validated, on the direct path AND by `Valid::check` (the `Vec` path). The witness
+    /// The hand-written decoder must not lose what a derived one would check: the group element
+    /// is still validated, on the direct path AND by `Valid::check` (the `Vec` path). The witness
     /// is a point of the curve outside the subgroup of order `p` (the cofactor of BLS12-381
     /// `G_1` is not `1`), which compressed encoding represents and only validation rejects.
     #[test]
     fn validated_decoding_still_validates_the_group_element() {
-        use ark_bls12_381::{Fq, G1Affine};
-
         let invalid = Error::from(SerializationError::InvalidData);
-        let outside = (1u64..=64)
-            .filter_map(|x| G1Affine::get_point_from_x_unchecked(Fq::from(x), false))
-            .find(|point| !point.is_in_correct_subgroup_assuming_on_curve())
+        let bytes = (1u64..=64)
+            .find_map(|x| {
+                let mut bytes = [0u8; 48];
+                bytes[40..].copy_from_slice(&x.to_be_bytes());
+                bytes[0] |= 0x80; // the compression flag
+                Option::<G1Affine>::from(G1Affine::from_compressed_unchecked(&bytes))
+                    .filter(|point| !bool::from(point.is_torsion_free()))
+                    .map(|_| bytes)
+            })
             .expect("a curve point outside the subgroup among 64 abscissae");
-        assert!(outside.is_on_curve());
-        let bytes = outside.to_bytes().unwrap();
         // control: the element decoder rejects it, and only because of the subgroup
-        assert_eq!(G1::from_bytes(&bytes), Err(invalid.clone()));
-        assert_eq!(
-            G1Affine::deserialize_compressed_unchecked(&bytes[..]).unwrap(),
-            outside
-        );
+        let outside = G1::read_encoded_unchecked(&bytes).unwrap();
+        assert!(!outside.is_valid());
+        assert_eq!(G1::read_encoded(&bytes), None);
 
         assert_eq!(Tag::from_bytes(&bytes), Err(invalid.clone()));
         let unchecked = Tag::deserialize_compressed_unchecked(&bytes[..]).unwrap();
@@ -1115,13 +1120,13 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xd71b);
         let (_, x0) = setup();
         let encodings = [
-            G1::generator(),
-            -G1::generator(),
-            G1::generator() * Fr::from(7u64),
-            G1::rand(&mut rng),
-            G1::zero(),
+            G1::GENERATOR,
+            -G1::GENERATOR,
+            G1::GENERATOR * Fr::from(7u64),
+            G1::uniform(&mut rng),
+            G1::IDENTITY,
         ]
-        .map(|g| g.to_bytes().unwrap());
+        .map(|g| g.encoded());
         let mut decoded = 0;
         for bytes in &encodings {
             // generic code: decode, then register (one key, as in the box)
@@ -1165,13 +1170,13 @@ mod tests {
     fn another_generator_is_another_function() {
         let mut rng = StdRng::seed_from_u64(0xd710);
         let (tag, _) = setup();
-        let h = G1::generator() * Fr::from(7u64);
-        let other = Tag::from_bytes(&h.to_bytes().unwrap()).unwrap();
+        let h = G1::GENERATOR * Fr::from(7u64);
+        let other = Tag::from_bytes(&h.encoded()).unwrap();
         assert!(other.is_well_formed());
         assert_eq!(*other.generator(), h);
         assert_ne!(other, tag);
 
-        let (key, s) = (tag.keygen(&mut rng), Fr::rand(&mut rng));
+        let (key, s) = (tag.keygen(&mut rng), Fr::uniform(&mut rng));
         let (t, t_other) = (tag.eval(&key, &s).unwrap(), other.eval(&key, &s).unwrap());
         assert_eq!(t_other * (key + s), h);
         assert_ne!(t_other, t);
@@ -1200,15 +1205,15 @@ mod tests {
         let tag = degenerate();
         assert!(!tag.is_well_formed());
         assert_ne!(tag, Tag::new());
-        let s = Fr::rand(&mut rng);
+        let s = Fr::uniform(&mut rng);
 
         // no evaluation is defined (its value would be the identity) ...
-        for key in [tag.keygen(&mut rng), Fr::zero(), -s, Fr::one() - s] {
+        for key in [tag.keygen(&mut rng), Fr::ZERO, -s, Fr::ONE - s] {
             assert_eq!(tag.eval(&key, &s), None);
         }
         // ... and no tag is admissible, although an arbitrary T "has" the witness K = −s
-        let t = G1::rand(&mut rng);
-        assert!(!t.is_zero());
+        let t = G1::uniform(&mut rng);
+        assert!(!bool::from(t.is_identity()));
         let (rel, _) = tag_relation(&tag, &t, &s).unwrap();
         assert!(rel.is_satisfied_by(&[-s]));
         let ctx = tag_proof_context(&tag, &t, &s, b"ctx").unwrap();
@@ -1242,13 +1247,13 @@ mod tests {
     #[test]
     fn register_fails_on_an_undefined_identifier() {
         let (tag, _) = setup();
-        let x0 = Fr::zero();
+        let x0 = Fr::ZERO;
         let mut rng = ZerosThen::new(4, 0xd712);
         assert_eq!(register(&tag, &x0, &mut rng), None);
         // a second registration draws the next key of the stream, which is defined
         let (id, usk) = register(&tag, &x0, &mut rng).expect("a defined identifier");
-        assert!(!usk.is_zero());
-        assert_eq!(id * (usk + x0), G1::generator());
+        assert!(!bool::from(usk.is_zero()));
+        assert_eq!(id * (usk + x0), G1::GENERATOR);
         assert!(tag.valid_tag(&id, &x0));
         // control: the same key stream from its second key on
         let mut rng = ZerosThen::new(0, 0xd712);
@@ -1262,7 +1267,7 @@ mod tests {
     fn attester_key_can_be_undefined_at_the_recipient_point() {
         let (tag, x0) = setup();
         let mut rng = StdRng::seed_from_u64(0xd714);
-        let x_q = Fr::rand(&mut rng);
+        let x_q = Fr::uniform(&mut rng);
         let usk_p = -x_q;
         // an admissible user key: its identifier is defined ...
         let id_p = tag.eval(&usk_p, &x0).expect("−x_Q ≠ −x_0");
@@ -1274,14 +1279,14 @@ mod tests {
             Err(Error::UndefinedTag)
         );
         // every other attester key is fine at this point
-        assert!(tag.eval(&(usk_p + Fr::one()), &x_q).is_some());
+        assert!(tag.eval(&(usk_p + Fr::ONE), &x_q).is_some());
     }
 
     // ----- genericity ----------------------------------------------------------------------------------
 
     fn generic_round_trip<G: PrimeGroup>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
-        let x0: G::ScalarField = point(DOMAIN);
+        let x0: G::Scalar = point(DOMAIN);
         for tag in [
             DY::<G, InsecureExponentHasher>::new(),
             DY::<G, InsecureExponentHasher>::setup(DOMAIN).unwrap(),
@@ -1295,21 +1300,21 @@ mod tests {
             assert_eq!(tag.eval(&usk, &-usk), None);
             assert_eq!(tag.eval(&-x0, &x0), None);
 
-            let s = G::ScalarField::rand(&mut rng);
+            let s = G::Scalar::uniform(&mut rng);
             let t = tag.eval(&usk, &s).unwrap();
             assert!(tag.valid_tag(&t, &s));
-            assert!(!tag.valid_tag(&G::zero(), &s));
-            assert_ne!(tag.eval(&(usk + G::ScalarField::ONE), &s).unwrap(), t);
+            assert!(!tag.valid_tag(&G::identity(), &s));
+            assert_ne!(tag.eval(&(usk + G::Scalar::ONE), &s).unwrap(), t);
             let (rel, _) = tag_relation(&tag, &t, &s).unwrap();
             assert!(rel.is_satisfied_by(&[usk]));
-            assert!(!rel.is_satisfied_by(&[usk + G::ScalarField::ONE]));
+            assert!(!rel.is_satisfied_by(&[usk + G::Scalar::ONE]));
 
             let proof = prove_tag(&tag, &usk, &t, &s, b"ctx", &mut rng).unwrap();
             assert!(verify_tag(&tag, &t, &s, b"ctx", &proof));
             assert!(!verify_tag(&tag, &t, &x0, b"ctx", &proof));
-            assert!(!verify_tag(&tag, &G::zero(), &s, b"ctx", &proof));
+            assert!(!verify_tag(&tag, &G::identity(), &s, b"ctx", &proof));
             assert_eq!(
-                prove_tag(&tag, &usk, &G::zero(), &s, b"ctx", &mut rng),
+                prove_tag(&tag, &usk, &G::identity(), &s, b"ctx", &mut rng),
                 Err(Error::InvalidTag)
             );
             assert_eq!(
@@ -1324,8 +1329,8 @@ mod tests {
     /// oracle, which suffices for the algebra).
     #[test]
     fn generic_over_the_group() {
-        generic_round_trip::<ark_bn254::G1Projective>(0xd716);
-        generic_round_trip::<ark_bn254::G2Projective>(0xd717);
-        generic_round_trip::<ark_bls12_381::G2Projective>(0xd718);
+        generic_round_trip::<G1Projective>(0xd716);
+        generic_round_trip::<G2Projective>(0xd718);
+        generic_round_trip::<Gt>(0xd717);
     }
 }

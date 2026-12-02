@@ -21,10 +21,9 @@
 
 use std::collections::BTreeMap;
 
-use ark_bls12_381::{Bls12_381, Fr, G1Affine, G1Projective};
-use ark_ec::PrimeGroup;
-use ark_ff::{BigInteger, PrimeField};
-use ark_serialize::CanonicalDeserialize;
+use predicate_credential_system::curve::{
+    Bls12_381, G1Projective, PrimeGroup, Scalar as Fr, ScalarField,
+};
 use predicate_credential_system::{
     hash::duplex_sponge::{DuplexSponge, decode_field, derive_session_id, ns},
     sigma::{
@@ -435,11 +434,11 @@ fn fiat_shamir_04_vectors() {
     assert_eq!(ran.values().sum::<usize>(), 23, "vectors run");
 }
 
-/// `DecodeField` of the library (arkworks' `from_le_bytes_mod_order` over the scalar field of
-/// BLS12-381) is `LE2IP(buf) mod p` of the reference above, on edge cases and random inputs.
+/// `DecodeField` of the library (`ScalarField::reduce_le` over the scalar field of BLS12-381) is
+/// `LE2IP(buf) mod p` of the reference above, on edge cases and random inputs.
 #[test]
 fn decode_field_is_the_integer_reduction() {
-    let r_hex = hex(&Fr::MODULUS.to_bytes_be());
+    let r_hex = hex(&Fr::modulus_be());
     let r = big(&format!("0x{r_hex}"));
     let check = |buf: &[u8]| {
         let ours: Fr = decode_field(buf).unwrap();
@@ -449,7 +448,7 @@ fn decode_field_is_the_integer_reduction() {
     };
     let mut edge = vec![[0u8; 48], [0xff; 48]];
     // p, p − 1, p + 1 and 2^256 · p as 48 little-endian bytes
-    let p_le = Fr::MODULUS.to_bytes_le();
+    let p_le: Vec<u8> = Fr::modulus_be().into_iter().rev().collect();
     let mut p = [0u8; 48];
     p[..32].copy_from_slice(&p_le);
     edge.push(p);
@@ -543,10 +542,10 @@ fn verify_batchable(tag: &[u8], rel: &GroupRelation<G1Projective>, narg: &[u8]) 
         return false;
     }
     let (commitment_bytes, response_bytes) = narg.split_at(NE * neq);
-    let Ok(commitment) = commitment_bytes
+    let Some(commitment) = commitment_bytes
         .chunks(NE)
-        .map(|chunk| G1Affine::deserialize_compressed(chunk).map(G1Projective::from))
-        .collect::<Result<Vec<_>, _>>()
+        .map(G1Projective::read_encoded)
+        .collect::<Option<Vec<_>>>()
     else {
         return false;
     };
@@ -760,7 +759,7 @@ fn compact_verifier_rejects_what_the_draft_rejects() {
     assert!(!verify_compact(tag, &rel, &narg[..narg.len() - 1]));
     assert!(!verify_compact(tag, &rel, &vec![0u8; narg.len()]));
     // a scalar re-encoded as s + p (non-canonical, same value modulo p)
-    let p = Fr::MODULUS.to_bytes_be();
+    let p = Fr::modulus_be();
     for at in (0..narg.len()).step_by(NS) {
         let s = &narg[at..at + NS];
         let mut sum = [0u8; NS];
@@ -796,7 +795,7 @@ fn compact_verifier_rejects_what_the_draft_rejects() {
     );
     // the first element of the statement moved by the generator
     let first = rel.elements()[0];
-    let moved = first + G1Projective::generator();
+    let moved = first + G1Projective::GENERATOR;
     let mut changed = GroupRelation::<G1Projective>::new();
     changed.alloc_scalars(rel.num_scalars());
     for element in rel.elements() {

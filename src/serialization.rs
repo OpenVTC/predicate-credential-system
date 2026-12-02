@@ -3,8 +3,10 @@
 //!
 //! # Bytes
 //!
-//! The wire format is the arkworks **compressed** canonical encoding, **validated**, without
-//! trailing bytes: [`to_bytes`], [`from_bytes`] and the blanket trait [`WireFormat`].
+//! The wire format is `ark-serialize`'s framing with the **compressed** canonical encoding of
+//! every group element and the canonical little-endian encoding of every scalar ([`crate::curve`],
+//! the bytes arkworks wrote for BLS12-381 in earlier versions), **validated**, without trailing
+//! bytes: [`to_bytes`], [`from_bytes`] and the blanket trait [`WireFormat`].
 //! A Fiat-Shamir proof ([`FSProof`](crate::sigma::FSProof)) encodes itself: its number of
 //! responses as a little-endian `u64`, then its NARG string, whose scalars are big-endian as
 //! `draft-irtf-cfrg-sigma-protocols-04` writes them.
@@ -12,11 +14,11 @@
 //! Implementation notes (not claims of the paper; the paper only asks to "reject malformed
 //! input", construction box, `VerifyAtt` step 3 and `VerifyProof` step 3):
 //!
-//! * Compressed decoding with validation checks that a point is on the curve and in the
-//!   prime-order subgroup and that a scalar is canonical (`< p`), so `z` and `z + p` are never
-//!   both accepted. Uncompressed input is never accepted by this crate: for BLS12-381 the
-//!   uncompressed validated path of arkworks 0.6.0 skips the curve equation.
-//! * arkworks validation **accepts** the identity point and the zero scalar. Every
+//! * Decoding with validation checks that a point is on the curve and in the prime-order
+//!   subgroup and that a scalar is canonical (`< p`), so `z` and `z + p` are never both
+//!   accepted. There is one encoding per element: the compressed one, in both modes of
+//!   `ark-serialize` (an uncompressed encoding is never written or accepted).
+//! * Validation **accepts** the identity point and the zero scalar. Every
 //!   non-degeneracy requirement of the paper (`T ≠ 1`, `σ'_1 ≠ 1`, ...) is therefore an explicit
 //!   check in the verifier of the corresponding relation, never a property of decoding. This is
 //!   about the VALUES of a statement. One parameter type adds a check of its own to validated
@@ -98,8 +100,8 @@
 //! ## Example
 //!
 //! ```
-//! use ark_bls12_381::{Bls12_381, G1Projective};
 //! use predicate_credential_system::{
+//!     curve::{Bls12_381, G1Projective},
 //!     hash::bls12_381::G1Hasher,
 //!     kiprf::DDH,
 //!     pcreds::{Reply, pairing::{PS, PairingBackend}},
@@ -118,8 +120,8 @@ use crate::error::Error;
 /// Encodes `value` in the compressed canonical encoding.
 ///
 /// # Errors
-/// [`Error::Serialization`] if the value's serializer fails (arkworks group and field elements
-/// never do when writing into memory).
+/// [`Error::Serialization`] if the value's serializer fails (none of this crate does when
+/// writing into memory).
 pub fn to_bytes<T: CanonicalSerialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::with_capacity(value.compressed_size());
     value.serialize_compressed(&mut bytes)?;
@@ -164,6 +166,120 @@ pub trait WireFormat: CanonicalSerialize + CanonicalDeserialize + Sized {
 
 impl<T: CanonicalSerialize + CanonicalDeserialize> WireFormat for T {}
 
+/// Implements `CanonicalSerialize`, `Valid` and `CanonicalDeserialize` of a struct field by
+/// field, in declaration order, the impls that `#[derive(CanonicalSerialize, …)]` would write if
+/// the curve types implemented the traits of `ark-serialize` (they cannot: neither the traits nor
+/// the types are this crate's). A field is one of
+///
+/// * `element`: a group element ([`crate::curve::PrimeGroup`]), its canonical encoding, decoded
+///   in arkworks' modes (`Validate::No` skips the subgroup check) and validated by `check`.
+/// * `scalar`: a scalar ([`crate::curve::ScalarField`]), 32 bytes little-endian, canonical.
+/// * `ark`: a value with its own `ark-serialize` impls.
+///
+/// The bytes are those of the derives over arkworks' types in earlier versions of this crate.
+///
+/// ```text
+/// canonical_fields!([E: Pairing] PSPair<E> { s1: element, s2: element });
+/// canonical_fields!([E: Pairing] G1Request<E> (element));
+/// ```
+macro_rules! canonical_fields {
+    ([$($gen:tt)*] $name:ident<$($p:ident),*> { $($field:ident : $kind:ident),+ $(,)? }) => {
+        impl<$($gen)*> ark_serialize::CanonicalSerialize for $name<$($p),*> {
+            fn serialize_with_mode<W: ark_serialize::Write>(
+                &self,
+                mut writer: W,
+                compress: ark_serialize::Compress,
+            ) -> Result<(), ark_serialize::SerializationError> {
+                let _ = compress;
+                $( $crate::serialization::canonical_fields!(@write $kind, &self.$field, &mut writer, compress); )+
+                Ok(())
+            }
+
+            fn serialized_size(&self, compress: ark_serialize::Compress) -> usize {
+                let _ = compress;
+                0 $( + $crate::serialization::canonical_fields!(@size $kind, &self.$field, compress) )+
+            }
+        }
+
+        impl<$($gen)*> ark_serialize::Valid for $name<$($p),*> {
+            fn check(&self) -> Result<(), ark_serialize::SerializationError> {
+                $( $crate::serialization::canonical_fields!(@check $kind, &self.$field); )+
+                Ok(())
+            }
+        }
+
+        impl<$($gen)*> ark_serialize::CanonicalDeserialize for $name<$($p),*> {
+            fn deserialize_with_mode<R: ark_serialize::Read>(
+                mut reader: R,
+                compress: ark_serialize::Compress,
+                validate: ark_serialize::Validate,
+            ) -> Result<Self, ark_serialize::SerializationError> {
+                let _ = (compress, validate);
+                Ok(Self {
+                    $( $field: $crate::serialization::canonical_fields!(@read $kind, &mut reader, compress, validate), )+
+                })
+            }
+        }
+    };
+    ([$($gen:tt)*] $name:ident<$($p:ident),*> ( $kind:ident )) => {
+        impl<$($gen)*> ark_serialize::CanonicalSerialize for $name<$($p),*> {
+            fn serialize_with_mode<W: ark_serialize::Write>(
+                &self,
+                mut writer: W,
+                compress: ark_serialize::Compress,
+            ) -> Result<(), ark_serialize::SerializationError> {
+                let _ = compress;
+                $crate::serialization::canonical_fields!(@write $kind, &self.0, &mut writer, compress);
+                Ok(())
+            }
+
+            fn serialized_size(&self, compress: ark_serialize::Compress) -> usize {
+                let _ = compress;
+                $crate::serialization::canonical_fields!(@size $kind, &self.0, compress)
+            }
+        }
+
+        impl<$($gen)*> ark_serialize::Valid for $name<$($p),*> {
+            fn check(&self) -> Result<(), ark_serialize::SerializationError> {
+                $crate::serialization::canonical_fields!(@check $kind, &self.0);
+                Ok(())
+            }
+        }
+
+        impl<$($gen)*> ark_serialize::CanonicalDeserialize for $name<$($p),*> {
+            fn deserialize_with_mode<R: ark_serialize::Read>(
+                mut reader: R,
+                compress: ark_serialize::Compress,
+                validate: ark_serialize::Validate,
+            ) -> Result<Self, ark_serialize::SerializationError> {
+                let _ = (compress, validate);
+                Ok(Self($crate::serialization::canonical_fields!(@read $kind, &mut reader, compress, validate)))
+            }
+        }
+    };
+    (@write element, $v:expr, $w:expr, $c:expr) => { $crate::curve::write_element($v, $w)? };
+    (@write scalar, $v:expr, $w:expr, $c:expr) => { $crate::curve::write_scalar($v, $w)? };
+    (@write ark, $v:expr, $w:expr, $c:expr) => {
+        ark_serialize::CanonicalSerialize::serialize_with_mode($v, $w, $c)?
+    };
+    (@size element, $v:expr, $c:expr) => { $crate::curve::element_size($v) };
+    (@size scalar, $v:expr, $c:expr) => { $crate::curve::scalar_size($v) };
+    (@size ark, $v:expr, $c:expr) => { ark_serialize::CanonicalSerialize::serialized_size($v, $c) };
+    (@check element, $v:expr) => {
+        if !$crate::curve::PrimeGroup::is_valid($v) {
+            return Err(ark_serialize::SerializationError::InvalidData);
+        }
+    };
+    (@check scalar, $v:expr) => {};
+    (@check ark, $v:expr) => { ark_serialize::Valid::check($v)? };
+    (@read element, $r:expr, $c:expr, $v:expr) => { $crate::curve::read_element($r, $v)? };
+    (@read scalar, $r:expr, $c:expr, $v:expr) => { $crate::curve::read_scalar($r)? };
+    (@read ark, $r:expr, $c:expr, $v:expr) => {
+        ark_serialize::CanonicalDeserialize::deserialize_with_mode($r, $c, $v)?
+    };
+}
+pub(crate) use canonical_fields;
+
 /// The length of the longest multibase base58btc text (`z…`, feature `serde`) of a value of at
 /// most `bytes` bytes: the prefix, then at most $`\lceil n\log 256/\log 58\rceil`$ digits for
 /// $`n`$ bytes (a leading zero byte is one digit `1`), bounded above by $`1.3657\,n+1`$, as
@@ -176,43 +292,48 @@ pub const fn max_multibase_len(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fr, G1Affine, G1Projective};
-    use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
-    use ark_ff::{BigInteger, PrimeField, Zero};
+    use ff::Field;
 
     use super::*;
+    use crate::curve::{
+        G1Projective, PrimeGroup, Scalar as Fr, ScalarField, WireElement, WireScalar,
+    };
+
+    type Point = WireElement<G1Projective>;
+    type Number = WireScalar<Fr>;
 
     #[test]
     fn round_trip_and_sizes() {
-        let p = G1Projective::generator() * Fr::from(7u64);
+        let p = WireElement(G1Projective::GENERATOR * Fr::from(7u64));
         let bytes = p.to_bytes().unwrap();
         assert_eq!(bytes.len(), 48);
-        assert_eq!(G1Projective::from_bytes(&bytes).unwrap(), p);
-        // projective and affine encodings coincide
-        assert_eq!(p.into_affine().to_bytes().unwrap(), bytes);
+        assert_eq!(Point::from_bytes(&bytes).unwrap(), p);
+        // the wire format of an element is its canonical encoding
+        assert_eq!(p.0.encoded(), bytes);
 
-        let s = Fr::from(123_456_789u64);
+        let s = WireScalar(Fr::from(123_456_789u64));
         let bytes = s.to_bytes().unwrap();
         assert_eq!(bytes.len(), 32);
-        assert_eq!(Fr::from_bytes(&bytes).unwrap(), s);
+        assert_eq!(Number::from_bytes(&bytes).unwrap(), s);
+        assert_eq!(s.0.to_le_vec(), bytes);
     }
 
     #[test]
     fn trailing_bytes_are_rejected() {
-        let mut bytes = Fr::from(5u64).to_bytes().unwrap();
+        let mut bytes = WireScalar(Fr::from(5u64)).to_bytes().unwrap();
         bytes.push(0);
-        assert_eq!(Fr::from_bytes(&bytes), Err(Error::TrailingBytes));
+        assert_eq!(Number::from_bytes(&bytes), Err(Error::TrailingBytes));
     }
 
     #[test]
     fn truncated_input_is_rejected() {
-        let bytes = G1Affine::generator().to_bytes().unwrap();
+        let bytes = WireElement(G1Projective::GENERATOR).to_bytes().unwrap();
         assert!(matches!(
-            G1Affine::from_bytes(&bytes[..47]),
+            Point::from_bytes(&bytes[..47]),
             Err(Error::Serialization(_))
         ));
         assert!(matches!(
-            G1Affine::from_bytes(&[]),
+            Point::from_bytes(&[]),
             Err(Error::Serialization(_))
         ));
     }
@@ -220,14 +341,15 @@ mod tests {
     #[test]
     fn non_canonical_scalar_is_rejected() {
         // the modulus itself is the smallest non-canonical encoding
-        let modulus = Fr::MODULUS.to_bytes_le();
+        let mut modulus = Fr::modulus_be();
+        modulus.reverse();
         assert_eq!(modulus.len(), 32);
         assert!(matches!(
-            Fr::from_bytes(&modulus),
+            Number::from_bytes(&modulus),
             Err(Error::Serialization(_))
         ));
         assert!(matches!(
-            Fr::from_bytes(&[0xff; 32]),
+            Number::from_bytes(&[0xff; 32]),
             Err(Error::Serialization(_))
         ));
     }
@@ -236,7 +358,7 @@ mod tests {
     fn malformed_point_is_rejected() {
         // all-zero bytes are not a valid compressed BLS12-381 point (the compression flag is unset)
         assert!(matches!(
-            G1Affine::from_bytes(&[0u8; 48]),
+            Point::from_bytes(&[0u8; 48]),
             Err(Error::Serialization(_))
         ));
     }
@@ -244,10 +366,14 @@ mod tests {
     /// Documents the hazard the module docs warn about: decoding does NOT reject the identity.
     #[test]
     fn identity_decodes_successfully() {
-        let bytes = G1Affine::zero().to_bytes().unwrap();
+        let bytes = WireElement(G1Projective::IDENTITY).to_bytes().unwrap();
         assert_eq!(bytes[0], 0xc0);
-        assert!(G1Affine::from_bytes(&bytes).unwrap().is_zero());
-        assert!(Fr::from_bytes(&[0u8; 32]).unwrap().is_zero());
+        assert!(bool::from(
+            Point::from_bytes(&bytes).unwrap().0.is_identity()
+        ));
+        assert!(bool::from(
+            Number::from_bytes(&[0u8; 32]).unwrap().0.is_zero()
+        ));
     }
 }
 
@@ -262,12 +388,10 @@ pub use self::text::{canonical, from_multibase, secret, to_multibase};
 /// switches it off; its public items are re-exported above.
 #[cfg(feature = "serde")]
 mod text {
-    use ark_ec::{PrimeGroup, pairing::Pairing};
-    use ark_ff::PrimeField;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use zeroize::Zeroizing;
 
     use crate::{
+        curve::{Pairing, PrimeGroup, ScalarField},
         error::Error,
         hash::HashToGroup,
         kiprf::{DDH, DY, ProtocolTag},
@@ -313,7 +437,7 @@ mod text {
         match multibase::decode(text) {
             Ok((BASE, bytes)) => Ok(bytes),
             Ok((base, bytes)) => {
-                drop(Zeroizing::new(bytes));
+                drop(crate::wipe::Secret::new(bytes));
                 Err(Error::Serialization(format!(
                     "multibase base {base:?} is not accepted, expected base58btc (prefix 'z')"
                 )))
@@ -378,7 +502,8 @@ mod text {
             T: CanonicalSerialize + ?Sized,
             S: Serializer,
         {
-            let bytes = Zeroizing::new(serialization::to_bytes(value).map_err(S::Error::custom)?);
+            let bytes =
+                crate::wipe::Secret::new(serialization::to_bytes(value).map_err(S::Error::custom)?);
             serialize_bytes(&bytes, serializer)
         }
 
@@ -387,7 +512,7 @@ mod text {
             bytes: &[u8],
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
-            let text = Zeroizing::new(to_multibase(bytes));
+            let text = crate::wipe::Secret::new(to_multibase(bytes));
             serializer.serialize_str(&text)
         }
 
@@ -395,7 +520,7 @@ mod text {
         pub(super) fn deserialize_bytes<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
-            let text = Zeroizing::new(String::deserialize(deserializer)?);
+            let text = crate::wipe::Secret::new(String::deserialize(deserializer)?);
             from_multibase(&text)
                 .map(Zeroizing::new)
                 .map_err(D::Error::custom)
@@ -434,7 +559,7 @@ mod text {
     }
 
     opaque! { canonical:
-        impl[F: PrimeField] FSProof<F>;
+        impl[F: ScalarField] FSProof<F>;
         impl[Bk: Backend] PublicParameters<Bk>;
         impl[E: Pairing, B: Base<E>, T: ProtocolTag<E::G1>] PairingParams<E, B, T>;
         impl[G: PrimeGroup, H: HashToGroup<G>] DDH<G, H>;

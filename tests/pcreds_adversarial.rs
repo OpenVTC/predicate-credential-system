@@ -52,7 +52,7 @@
 //! | inadmissible helper keys | `hvk ∈ V_pp`, checked once (`HelperKey`) | `inadmissible_helper_keys_are_refused` |
 //! | `Tag_DY` undefined points; a degenerate RNG | `UndefinedTag`; `Register` samples once (`RegisterFailed`) | `tag_dy_undefined_points`, `register_fails_on_an_undefined_identifier` |
 //! | received parameters that are not `Setup(label)` | `from_public_parameters` | `received_parameters_must_be_derived` |
-//! | A1 over a second pairing (BN254, with the insecure test oracle) | the same public checks | `a1_over_bn254_*` |
+//! | A1 with another hash-to-group oracle (the insecure test oracle) | the same public checks | `a1_with_the_test_oracle_*` |
 //!
 //! # Not ported from the earlier construction (`pcs`)
 //!
@@ -69,17 +69,19 @@
 
 mod common;
 
-use ark_bls12_381::{Fq, Fq2, Fr, G1Affine, G2Affine};
-use ark_bn254::Bn254;
-use ark_ec::{AffineRepr, PrimeGroup, pairing::Pairing};
-use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, UniformRand, Zero};
-use ark_serialize::{CanonicalDeserialize, Valid};
+use ark_serialize::CanonicalDeserialize;
 use common::{
     BBS, BaseTest, Bk, DDH, DY, Deployment, E, G1, G2, Member, PS, random_attestation,
     random_proof, random_request,
 };
+use ff::Field;
+use group::Group;
 use predicate_credential_system::{
     Error,
+    curve::{
+        Bls12_381, G1Affine, G2Affine, Pairing, PrimeGroup, Scalar as Fr, ScalarField, WireElement,
+        WireScalar,
+    },
     hash::testing::InsecureExponentHasher,
     kiprf::{self, ProtocolTag},
     pcreds::{
@@ -119,25 +121,34 @@ type Holder<'a, B, T> = (&'a User<Bk<B, T>>, &'a Credential<Bk<B, T>>);
 /// `G_1` (the cofactor of BLS12-381 `G_1` is divisible by 3; `(0, ±√b)` are points of order 3
 /// of every curve `y² = x³ + b`, its inflection points on the line `x = 0`).
 fn p3() -> G1 {
-    let p = G1Affine::new_unchecked(Fq::zero(), Fq::from(2u64));
-    assert!(p.is_on_curve() && !p.is_in_correct_subgroup_assuming_on_curve());
-    let p: G1 = p.into_group();
-    assert!(!p.is_zero() && (p + p + p).is_zero(), "P_3 has order 3");
+    // x = 0 under the compression flag, the smaller ordinate: the point (0, ±2)
+    let mut bytes = [0u8; 48];
+    bytes[0] = 0x80;
+    let p = Option::<G1Affine>::from(G1Affine::from_compressed_unchecked(&bytes)).expect("(0, 2)");
+    assert!(bool::from(p.is_on_curve()) && !bool::from(p.is_torsion_free()));
+    let p = G1::from(p);
+    assert!(
+        !bool::from(p.is_identity()) && bool::from((p + p + p).is_identity()),
+        "P_3 has order 3"
+    );
     p
 }
 
 /// A point of the curve of `G_2` OUTSIDE the prime-order subgroup `G_2`.
 fn g2_off_subgroup() -> G2 {
-    let mut x = Fq2::one();
-    loop {
-        if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false)
-            && p.is_on_curve()
-            && !p.is_in_correct_subgroup_assuming_on_curve()
+    for k in 1u64.. {
+        // x = k + 0·u: c_1 ‖ c_0 big-endian, the compression flag in the first byte
+        let mut bytes = [0u8; 96];
+        bytes[88..].copy_from_slice(&k.to_be_bytes());
+        bytes[0] |= 0x80;
+        if let Some(p) = Option::<G2Affine>::from(G2Affine::from_compressed_unchecked(&bytes))
+            && bool::from(p.is_on_curve())
+            && !bool::from(p.is_torsion_free())
         {
-            return p.into_group();
+            return G2::from(p);
         }
-        x += Fq2::one();
     }
+    unreachable!("a point outside the subgroup among the abscissae k")
 }
 
 /// Whether the `G_1` equation `eq` holds for the witness `w` (one clause of a relation).
@@ -268,10 +279,11 @@ fn cheat_attestation<B: BaseTest, T: ProtocolTag<G1> + 'static>(
     witness: &[Fr],
     rng: &mut StdRng,
 ) -> Result<Attestation<Bk<B, T>>, Error> {
-    let xq = pcreds.recipient_point(hvk.vk(), id_q)?;
-    let tag =
-        <Bk<B, T> as Backend>::tag(pcreds.params(), &witness[0], &xq).ok_or(Error::UndefinedTag)?;
-    let relation = <Bk<B, T>>::attestation_relation(pcreds.params(), hvk.vk(), &show, &tag, &xq)?;
+    let xq = pcreds.recipient_point(hvk.vk(), &WireElement(*id_q))?;
+    let tag = <Bk<B, T> as Backend>::tag(pcreds.params(), &WireScalar(witness[0]), &xq)
+        .ok_or(Error::UndefinedTag)?;
+    let relation =
+        <Bk<B, T>>::attestation_relation(pcreds.params(), hvk.vk(), &show, &tag.0, &xq.0)?;
     let ctx = pcreds.attestation_context(hvk.vk())?;
     let proof = fiat_shamir::prove(&relation, witness, &ctx, rng)?;
     assert!(
@@ -315,12 +327,12 @@ fn show_and_witness<B: BaseTest, T: ProtocolTag<G1> + 'static>(
     let (show, omega) = B::rerand(
         &pcreds.params().base,
         hvk.vk(),
-        user.expose_key(),
+        &user.expose_key().0,
         cred.as_inner(),
         rng,
     );
     let mut witness = Witness::new();
-    witness.push(*user.expose_key());
+    witness.push(user.expose_key().0);
     B::possession_witness(cred.as_inner(), &omega, &mut witness);
     (show, witness.to_vec())
 }
@@ -347,7 +359,7 @@ fn forge_small_order(
     ctx: &[u8],
     rng: &mut StdRng,
 ) -> FSProof<Fr> {
-    let outside = |p: &G1| p.check().is_err();
+    let outside = |p: &G1| !p.is_valid();
     let shifted: Vec<bool> = relation
         .g1_linear_equations()
         .iter()
@@ -358,7 +370,7 @@ fn forge_small_order(
         .collect();
     assert!(shifted.contains(&true), "an element outside G_1");
     let shift = p3();
-    let multiples = [G1::zero(), shift, shift + shift];
+    let multiples = [G1::IDENTITY, shift, shift + shift];
     for _ in 0..FORGE_ATTEMPTS {
         let (mut commitment, state) = commit(relation, rng).expect("commit");
         for (a, _) in commitment.g1.iter_mut().zip(&shifted).filter(|(_, s)| **s) {
@@ -389,12 +401,11 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 /// `bytes` with the compressed encoding of the `G_1` element `element` (which must occur exactly
 /// once) replaced by that of `element + P_3`, which is on the curve and outside `G_1`.
 fn shifted_in(bytes: &[u8], element: &G1) -> Vec<u8> {
-    let needle = element.to_bytes().expect("encode");
+    let needle = element.encoded();
     let at = occurrences(bytes, &needle);
     assert_eq!(at.len(), 1, "the element occurs once in the encoding");
     let mut out = bytes.to_vec();
-    out[at[0]..at[0] + needle.len()]
-        .copy_from_slice(&(*element + p3()).to_bytes().expect("encode"));
+    out[at[0]..at[0] + needle.len()].copy_from_slice(&(*element + p3()).encoded());
     out
 }
 
@@ -458,15 +469,15 @@ impl AdversarialBase for PS {
 
     fn random_credential(rng: &mut StdRng) -> PSPair<E> {
         PSPair {
-            s1: G1::rand(rng),
-            s2: G1::rand(rng),
+            s1: G1::uniform(rng),
+            s2: G1::uniform(rng),
         }
     }
 
     fn degenerate_credential(_rng: &mut StdRng) -> PSPair<E> {
         PSPair {
-            s1: G1::zero(),
-            s2: G1::zero(),
+            s1: G1::IDENTITY,
+            s2: G1::IDENTITY,
         }
     }
 
@@ -476,8 +487,8 @@ impl AdversarialBase for PS {
 
     fn identity_pre_credential() -> PSPair<E> {
         PSPair {
-            s1: G1::zero(),
-            s2: G1::zero(),
+            s1: G1::IDENTITY,
+            s2: G1::IDENTITY,
         }
     }
 
@@ -517,13 +528,13 @@ impl AdversarialBase for PS {
     fn pairing_equation(_pp: &(), vk: &PSVerificationKey<E>, usk: &Fr, cred: &PSPair<E>) -> bool {
         pairing_product_is_identity::<E>(&[
             (cred.s1, vk.x2 + vk.y2 * usk),
-            (-cred.s2, G2::generator()),
+            (-cred.s2, G2::GENERATOR),
         ])
     }
 
     /// `σ' = (1, 1)`: the clause reads `1 = 1` for every `(usk, t)`.
     fn credential_free_show(_pp: &(), _key: &Fr, rng: &mut StdRng) -> (PSPair<E>, Vec<Fr>) {
-        (Self::zero_show(), vec![Fr::rand(rng)])
+        (Self::zero_show(), vec![Fr::uniform(rng)])
     }
 }
 
@@ -532,31 +543,31 @@ impl AdversarialBase for BBS {
 
     fn random_credential(rng: &mut StdRng) -> BBSCredential<E> {
         BBSCredential {
-            a: G1::rand(rng),
-            e: Fr::rand(rng),
-            rho: Fr::rand(rng),
+            a: G1::uniform(rng),
+            e: Fr::uniform(rng),
+            rho: Fr::uniform(rng),
         }
     }
 
     fn degenerate_credential(rng: &mut StdRng) -> BBSCredential<E> {
         BBSCredential {
-            a: G1::zero(),
-            e: Fr::rand(rng),
-            rho: Fr::rand(rng),
+            a: G1::IDENTITY,
+            e: Fr::uniform(rng),
+            rho: Fr::uniform(rng),
         }
     }
 
     fn random_pre_credential(rng: &mut StdRng) -> BBSPreCredential<E> {
         BBSPreCredential {
-            a: G1::rand(rng),
-            e: Fr::rand(rng),
+            a: G1::uniform(rng),
+            e: Fr::uniform(rng),
         }
     }
 
     fn identity_pre_credential() -> BBSPreCredential<E> {
         BBSPreCredential {
-            a: G1::zero(),
-            e: Fr::zero(),
+            a: G1::IDENTITY,
+            e: Fr::ZERO,
         }
     }
 
@@ -592,7 +603,7 @@ impl AdversarialBase for BBS {
         usk: &Fr,
         cred: &BBSCredential<E>,
     ) -> bool {
-        let g2 = G2::generator();
+        let g2 = G2::GENERATOR;
         pairing_product_is_identity::<E>(&[
             (cred.a, vk.0 + g2 * cred.e),
             (-pp.b(usk, &cred.rho), g2),
@@ -606,16 +617,19 @@ impl AdversarialBase for BBS {
         key: &Fr,
         rng: &mut StdRng,
     ) -> (BBSShow<E>, Vec<Fr>) {
-        let rho = Fr::rand(rng);
+        let rho = Fr::uniform(rng);
         let d = pp.b(key, &rho);
-        let one = Fr::one();
+        let one = Fr::ONE;
         let show = BBSShow {
-            a_bar: G1::zero(),
+            a_bar: G1::IDENTITY,
             b_bar: d,
             d,
         };
         // (ρ, r_1, e, r_3, u, v)
-        (show, vec![rho, one, Fr::rand(rng), one, one, Fr::rand(rng)])
+        (
+            show,
+            vec![rho, one, Fr::uniform(rng), one, one, Fr::uniform(rng)],
+        )
     }
 }
 
@@ -661,11 +675,11 @@ fn a1_ps_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64)
     // σ' = (1, 1): k = 2 credential-free attestations under two fresh keys
     let forged: Vec<_> = (0..2)
         .map(|_| {
-            let witness = [Fr::rand(&mut rng), Fr::rand(&mut rng)];
+            let witness = [Fr::uniform(&mut rng), Fr::uniform(&mut rng)];
             cheat_attestation(
                 &dep.pcreds,
                 &dep.hvk,
-                newcomer.id(),
+                &newcomer.id().0,
                 identity.clone(),
                 &witness,
                 &mut rng,
@@ -695,7 +709,7 @@ fn a1_ps_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64)
         &dep.hvk,
         b"m",
         identity,
-        &[Fr::rand(&mut rng), Fr::rand(&mut rng)],
+        &[Fr::uniform(&mut rng), Fr::uniform(&mut rng)],
         &mut rng,
     )
     .unwrap();
@@ -706,16 +720,16 @@ fn a1_ps_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64)
 
     // σ' = (1, σ'_2), σ'_2 ≠ 1: no witness, and the same public check
     let half = PSPair::<E> {
-        s1: G1::zero(),
-        s2: G1::rand(&mut rng),
+        s1: G1::IDENTITY,
+        s2: G1::uniform(&mut rng),
     };
     assert_eq!(
         cheat_attestation(
             &dep.pcreds,
             &dep.hvk,
-            newcomer.id(),
+            &newcomer.id().0,
             half.clone(),
-            &[Fr::rand(&mut rng), Fr::rand(&mut rng)],
+            &[Fr::uniform(&mut rng), Fr::uniform(&mut rng)],
             &mut rng
         )
         .err(),
@@ -732,22 +746,22 @@ fn a1_ps_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64)
 
     // σ' = (σ'_1, 1), σ'_1 ≠ 1: the public check passes; the witness takes the helper's key
     let other = PSPair::<E> {
-        s1: G1::rand(&mut rng),
-        s2: G1::zero(),
+        s1: G1::uniform(&mut rng),
+        s2: G1::IDENTITY,
     };
     assert!(<PS as Base<E>>::possession_public_check(
         &(),
         dep.hvk.vk(),
         &other
     ));
-    let key = Fr::rand(&mut rng);
+    let key = Fr::uniform(&mut rng);
     assert_eq!(
         cheat_attestation(
             &dep.pcreds,
             &dep.hvk,
-            newcomer.id(),
+            &newcomer.id().0,
             other.clone(),
-            &[key, Fr::rand(&mut rng)],
+            &[key, Fr::uniform(&mut rng)],
             &mut rng
         )
         .err(),
@@ -762,18 +776,18 @@ fn a1_ps_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64)
         Err(Error::InvalidProof)
     );
     // the holder of (x, y) has the witness t = −(x + y·K) for every K
-    let (x, y) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
-    let g2 = G2::generator();
+    let (x, y) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
+    let g2 = G2::GENERATOR;
     let vk = PSVerificationKey::<E> {
         x2: g2 * x,
         y2: g2 * y,
-        y1: G1::generator() * y,
+        y1: G1::GENERATOR * y,
     };
     let known = dep.pcreds.helper_key(&vk).expect("an admissible key");
     let att = cheat_attestation(
         &dep.pcreds,
         &known,
-        newcomer.id(),
+        &newcomer.id().0,
         other,
         &[key, -(x + y * key)],
         &mut rng,
@@ -864,16 +878,20 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
     );
     let params = dep.pcreds.params().clone();
     let vk = dep.hvk.vk().clone();
-    let g2 = G2::generator();
+    let g2 = G2::GENERATOR;
     let pairing_check = |show: &BBSShow<E>| {
         pairing_product_is_identity::<E>(&[(show.a_bar, vk.0), (-show.b_bar, g2)])
     };
-    let (zero, one, identity) = (Fr::zero(), Fr::one(), G1::zero());
+    let (zero, one, identity) = (Fr::ZERO, Fr::ONE, G1::IDENTITY);
     let xq = dep.pcreds.recipient_point(&vk, newcomer.id()).unwrap();
     let ctx = dep.pcreds.attestation_context(&vk).unwrap();
-    let (key, rho, e) = (Fr::rand(&mut rng), Fr::rand(&mut rng), Fr::rand(&mut rng));
+    let (key, rho, e) = (
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+    );
     let d = params.base.b(&key, &rho);
-    let tag = <Bk<BBS, T> as Backend>::tag(&params, &key, &xq).unwrap();
+    let tag = <Bk<BBS, T> as Backend>::tag(&params, &WireScalar(key), &xq).unwrap();
     let attestation_with = |show: BBSShow<E>, rng: &mut StdRng| Attestation::<Bk<BBS, T>> {
         tag,
         show,
@@ -887,12 +905,12 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
         d,
     };
     assert!(pairing_check(&old), "the pairing equation reads 1 = 1");
-    let relation = <Bk<BBS, T>>::attestation_relation(&params, &vk, &old, &tag, &xq).unwrap();
+    let relation = <Bk<BBS, T>>::attestation_relation(&params, &vk, &old, &tag.0, &xq.0).unwrap();
     let [first, second, third, tag_clause] = &relation.g1_linear_equations()[..] else {
         panic!("three possession clauses and the tag clause");
     };
     for _ in 0..4 {
-        let (u, v) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+        let (u, v) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
         let w = [key, rho, zero, e, one, u, v];
         assert!(holds(first, &w) && holds(second, &w) && holds(tag_clause, &w));
         assert!(!holds(third, &w), "D = B̄^u Ā^v = 1 for every (u, v)");
@@ -901,7 +919,7 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
             cheat_attestation(
                 &dep.pcreds,
                 &dep.hvk,
-                newcomer.id(),
+                &newcomer.id().0,
                 old.clone(),
                 &w,
                 &mut rng
@@ -911,7 +929,7 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
         );
     }
     // against the two-clause show the forgery goes through the bare Fiat–Shamir check
-    let two = two_clause_relation(&params, &old, &tag, &xq);
+    let two = two_clause_relation(&params, &old, &tag.0, &xq.0);
     let w = [key, rho, zero, e, one];
     let proof = fiat_shamir::prove(&two, &w, &ctx, &mut rng).expect("the two clauses hold");
     assert!(fiat_shamir::verify(&two, &ctx, &proof));
@@ -937,14 +955,16 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
     // (1, D, D): all three clauses hold; Ā ≠ 1 and the pairing check reject it
     let mut forged = Vec::new();
     for _ in 0..2 {
-        let key = Fr::rand(&mut rng);
+        let key = Fr::uniform(&mut rng);
         let (show, extra) = BBS::credential_free_show(&params.base, &key, &mut rng);
-        assert!(show.a_bar.is_zero() && show.b_bar == show.d && !pairing_check(&show));
+        assert!(
+            bool::from(show.a_bar.is_identity()) && show.b_bar == show.d && !pairing_check(&show)
+        );
         let witness: Vec<Fr> = core::iter::once(key).chain(extra).collect();
         let att = cheat_attestation(
             &dep.pcreds,
             &dep.hvk,
-            newcomer.id(),
+            &newcomer.id().0,
             show.clone(),
             &witness,
             &mut rng,
@@ -967,17 +987,21 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
     assert!(evaluated.tags().is_empty() && !evaluated.is_valid());
 
     // (Ā, D·Ā^{-e}, D), Ā ≠ 1: only the pairing check rejects it
-    let a_bar = G1::rand(&mut rng);
+    let a_bar = G1::uniform(&mut rng);
     let general = BBSShow::<E> {
         a_bar,
         b_bar: d - a_bar * e,
         d,
     };
-    assert!(!general.a_bar.is_zero() && !general.d.is_zero() && !pairing_check(&general));
+    assert!(
+        !bool::from(general.a_bar.is_identity())
+            && !bool::from(general.d.is_identity())
+            && !pairing_check(&general)
+    );
     let att = cheat_attestation(
         &dep.pcreds,
         &dep.hvk,
-        newcomer.id(),
+        &newcomer.id().0,
         general,
         &[key, rho, one, e, one, one, e],
         &mut rng,
@@ -1001,16 +1025,17 @@ fn a1_bbs_degenerate_shows<T: ProtocolTag<G1> + 'static>(label: &[u8], seed: u64
             d: identity,
         },
     ] {
-        let relation = <Bk<BBS, T>>::attestation_relation(&params, &vk, &show, &tag, &xq).unwrap();
+        let relation =
+            <Bk<BBS, T>>::attestation_relation(&params, &vk, &show, &tag.0, &xq.0).unwrap();
         let equations = relation.g1_linear_equations();
         for _ in 0..4 {
-            let u = Fr::rand(&mut rng);
+            let u = Fr::uniform(&mut rng);
             let w = [
                 key,
-                Fr::rand(&mut rng),
-                Fr::rand(&mut rng),
+                Fr::uniform(&mut rng),
+                Fr::uniform(&mut rng),
                 e,
-                Fr::rand(&mut rng),
+                Fr::uniform(&mut rng),
                 u,
                 e * u,
             ];
@@ -1059,15 +1084,19 @@ fn a1_bbs_weak_generators_and_identity_d() {
     type Weak = Pcreds<BBS, DDH>;
     let label = b"adv/a1/bbs-weak-generators";
     let mut rng = StdRng::seed_from_u64(0xad01_0005);
-    let a = [Fr::rand(&mut rng), Fr::rand(&mut rng), Fr::rand(&mut rng)];
-    assert!(a.iter().all(|a| !a.is_zero()));
-    let g1 = G1::generator();
+    let a = [
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+    ];
+    assert!(a.iter().all(|a| !bool::from(a.is_zero())));
+    let g1 = G1::GENERATOR;
     let weak = BBSParams::<E> {
         h0: g1 * a[0],
         hu: g1 * a[1],
         hr: g1 * a[2],
     };
-    let identity_base = |key: Fr| -(a[0] + a[1] * key) * a[2].inverse().unwrap();
+    let identity_base = |key: Fr| -(a[0] + a[1] * key) * a[2].invert().unwrap();
     let pcreds = Weak::setup_with_params(
         label,
         PairingParams {
@@ -1086,20 +1115,20 @@ fn a1_bbs_weak_generators_and_identity_d() {
     // (K, ρ_K, r_1, e, 0, u, v) next to an honest show
     let mut attestations = Vec::new();
     for _ in 0..3 {
-        let key = Fr::rand(&mut rng);
+        let key = Fr::uniform(&mut rng);
         let rho = identity_base(key);
-        assert!(weak.b(&key, &rho).is_zero());
+        assert!(bool::from(weak.b(&key, &rho).is_identity()));
         let (show, honest) = show_and_witness(&pcreds, &hvk, (&member, &cred), &mut rng);
         let w = [
             key,
             rho,
             honest[2],
             honest[3],
-            Fr::zero(),
+            Fr::ZERO,
             honest[5],
             honest[6],
         ];
-        let att = cheat_attestation(&pcreds, &hvk, newcomer.id(), show, &w, &mut rng)
+        let att = cheat_attestation(&pcreds, &hvk, &newcomer.id().0, show, &w, &mut rng)
             .expect("r_3 = 0 with B(K, ρ_K) = 1");
         assert_eq!(
             pcreds.check_attestation(&hvk, newcomer.id(), &att),
@@ -1125,32 +1154,32 @@ fn a1_bbs_weak_generators_and_identity_d() {
     ));
 
     // the key holder with a generator relation: D = 1, and D = Ā^δ
-    let x = Fr::rand(&mut rng);
+    let x = Fr::uniform(&mut rng);
     let known = pcreds
-        .helper_key(&BBSVerificationKey(G2::generator() * x))
+        .helper_key(&BBSVerificationKey(G2::GENERATOR * x))
         .expect("V_pp = G_2");
     let (key, a_bar, u, delta) = (
-        Fr::rand(&mut rng),
-        G1::rand(&mut rng),
-        Fr::rand(&mut rng),
-        Fr::rand(&mut rng),
+        Fr::uniform(&mut rng),
+        G1::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
     );
     let rho = identity_base(key);
     let att = cheat_attestation(
         &pcreds,
         &known,
-        newcomer.id(),
+        &newcomer.id().0,
         BBSShow {
             a_bar,
             b_bar: a_bar * x,
-            d: G1::zero(),
+            d: G1::IDENTITY,
         },
         &[
             key,
             rho,
-            Fr::rand(&mut rng),
+            Fr::uniform(&mut rng),
             -x,
-            Fr::rand(&mut rng),
+            Fr::uniform(&mut rng),
             u,
             -(x * u),
         ],
@@ -1165,13 +1194,13 @@ fn a1_bbs_weak_generators_and_identity_d() {
     let att = cheat_attestation(
         &pcreds,
         &known,
-        newcomer.id(),
+        &newcomer.id().0,
         BBSShow {
             a_bar,
             b_bar: a_bar * x,
             d: a_bar * delta,
         },
-        &[key, rho, Fr::zero(), -x, Fr::zero(), u, delta - x * u],
+        &[key, rho, Fr::ZERO, -x, Fr::ZERO, u, delta - x * u],
         &mut rng,
     )
     .expect("(r_1, r_3) = (0, 0)");
@@ -1190,8 +1219,14 @@ fn a1_bbs_weak_generators_and_identity_d() {
     );
     let derived = Weak::setup(label).unwrap();
     assert_ne!(derived.params().base, weak);
-    for key in [*member.expose_key(), Fr::rand(&mut rng)] {
-        assert!(!derived.params().base.b(&key, &identity_base(key)).is_zero());
+    for key in [member.expose_key().0, Fr::uniform(&mut rng)] {
+        assert!(!bool::from(
+            derived
+                .params()
+                .base
+                .b(&key, &identity_base(key))
+                .is_identity()
+        ));
     }
 }
 
@@ -1215,11 +1250,11 @@ fn identity_tags<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8],
         b"t",
         &mut rng,
     );
-    let identity = G1::zero();
+    let identity = G1::IDENTITY;
 
     // t = 1
     let bad = Attestation {
-        tag: identity,
+        tag: WireElement(identity),
         ..att.clone()
     };
     assert_eq!(
@@ -1235,7 +1270,7 @@ fn identity_tags<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8],
         .request_attestation(&dep.hvk, &newcomer, b"s", b"c", &mut rng)
         .unwrap();
     let bad = AttestationRequest {
-        id: identity,
+        id: WireElement(identity),
         ..request
     };
     assert_eq!(
@@ -1245,7 +1280,8 @@ fn identity_tags<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8],
         Some(Error::InvalidTag)
     );
     assert_eq!(
-        dep.pcreds.check_attestation(&dep.hvk, &identity, &att),
+        dep.pcreds
+            .check_attestation(&dep.hvk, &WireElement(identity), &att),
         Err(Error::InvalidTag)
     );
     let (message, _) = dep
@@ -1253,7 +1289,7 @@ fn identity_tags<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8],
         .request_credential(&dep.hvk, &newcomer, vec![att], b"id", &mut rng)
         .unwrap();
     let bad = CredentialRequest {
-        id: identity,
+        id: WireElement(identity),
         ..message
     };
     assert_eq!(
@@ -1298,9 +1334,9 @@ fn identity_tags_bbs_dy() {
 fn zero_key_of_tag_ddh<B: AdversarialBase>(label: &[u8], seed: u64) {
     let dep = Deployment::<B, DDH>::new(label, 1, seed);
     let mut rng = StdRng::seed_from_u64(seed ^ 0x2e70);
-    let (zero, identity) = (Fr::zero(), G1::zero());
+    let (zero, identity) = (Fr::ZERO, G1::IDENTITY);
     assert_eq!(
-        dep.pcreds.user(&dep.hvk, zero).err(),
+        dep.pcreds.user(&dep.hvk, WireScalar(zero)).err(),
         Some(Error::UndefinedTag)
     );
     let params = dep.pcreds.params().clone();
@@ -1308,12 +1344,12 @@ fn zero_key_of_tag_ddh<B: AdversarialBase>(label: &[u8], seed: u64) {
     let x0 = *dep.hvk.identifier_point();
 
     // π_id for id = 1
-    let relation = <Bk<B, DDH>>::identifier_relation(&params, &identity, &x0).unwrap();
+    let relation = <Bk<B, DDH>>::identifier_relation(&params, &identity, &x0.0).unwrap();
     let ctx = dep.pcreds.identifier_context(b"s", b"c");
     let proof = fiat_shamir::prove(&relation, &[zero], &ctx, &mut rng).expect("1 = htag(x_0)^0");
     assert!(fiat_shamir::verify(&relation, &ctx, &proof));
     let request = AttestationRequest::<Bk<B, DDH>> {
-        id: identity,
+        id: WireElement(identity),
         proof,
     };
     assert_eq!(
@@ -1325,14 +1361,15 @@ fn zero_key_of_tag_ddh<B: AdversarialBase>(label: &[u8], seed: u64) {
 
     // π_iss for id = 1
     let (request, tau) =
-        <Bk<B, DDH> as Backend>::prepare_issue(&params, &vk, &zero, &mut rng).unwrap();
-    let relation = <Bk<B, DDH>>::issuance_relation(&params, &vk, &request, &identity, &x0).unwrap();
+        <Bk<B, DDH> as Backend>::prepare_issue(&params, &vk, &WireScalar(zero), &mut rng).unwrap();
+    let relation =
+        <Bk<B, DDH>>::issuance_relation(&params, &vk, &request, &identity, &x0.0).unwrap();
     let ctx = dep.pcreds.issuance_context(&vk, b"r", &[]).unwrap();
-    let proof = fiat_shamir::prove(&relation, &[zero, tau], &ctx, &mut rng)
+    let proof = fiat_shamir::prove(&relation, &[zero, tau.0], &ctx, &mut rng)
         .expect("Ĉ opens to usk = 0, and 1 = htag(x_0)^0");
     assert!(fiat_shamir::verify(&relation, &ctx, &proof));
     let message = CredentialRequest {
-        id: identity,
+        id: WireElement(identity),
         attestations: Vec::new(),
         request: request.clone(),
         proof,
@@ -1347,25 +1384,32 @@ fn zero_key_of_tag_ddh<B: AdversarialBase>(label: &[u8], seed: u64) {
     // t = 1 from a credential on usk = 0
     let sk = signing_key(&dep.helper);
     let pre = <Bk<B, DDH> as Backend>::blind_issue(&params, &sk, &request, &mut rng).unwrap();
-    let cred = <Bk<B, DDH> as Backend>::unblind(&params, &vk, &zero, &pre, &tau)
+    let cred = <Bk<B, DDH> as Backend>::unblind(&params, &vk, &WireScalar(zero), &pre, &tau)
         .expect("a valid credential on usk = 0");
     let newcomer = dep.pcreds.register(&dep.hvk, &mut rng).unwrap();
     let xq = dep.pcreds.recipient_point(&vk, newcomer.id()).unwrap();
     let ctx = dep.pcreds.attestation_context(&vk).unwrap();
+    let identity_tag = WireElement(identity);
     let statement = AttestationStatement {
         vk: &vk,
-        tag: &identity,
+        tag: &identity_tag,
         point: &xq,
     };
     let (show, proof) = <Bk<B, DDH> as Backend>::prove_attestation(
-        &params, &statement, &zero, &cred, &ctx, &mut rng,
+        &params,
+        &statement,
+        &WireScalar(zero),
+        &cred,
+        &ctx,
+        &mut rng,
     )
     .expect("R_att holds: the tag clause reads 1 = htag(x_Q)^0");
-    let relation = <Bk<B, DDH>>::attestation_relation(&params, &vk, &show, &identity, &xq).unwrap();
+    let relation =
+        <Bk<B, DDH>>::attestation_relation(&params, &vk, &show, &identity, &xq.0).unwrap();
     assert!(fiat_shamir::verify(&relation, &ctx, &proof));
     assert!(B::possession_public_check(&params.base, &vk, &show));
     let att = Attestation {
-        tag: identity,
+        tag: WireElement(identity),
         show,
         proof,
     };
@@ -1586,7 +1630,7 @@ fn contexts<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8], seed
     let (pcreds, hvk) = (&dep.pcreds, &dep.hvk);
     let params = pcreds.params().clone();
     let vk = hvk.vk().clone();
-    let x0 = *hvk.identifier_point();
+    let x0 = hvk.identifier_point().0;
     let there = Pcreds::<B, T>::setup(&[label, b"/elsewhere"].concat()).unwrap();
     let there_hvk = there
         .helper_key(&vk)
@@ -1634,8 +1678,9 @@ fn contexts<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8], seed
             .err(),
         Some(Error::InvalidProof)
     );
-    let relation = <Bk<B, T>>::identifier_relation(&params, newcomer.id(), &x0).unwrap();
-    let proof = fiat_shamir::prove(&relation, &[*newcomer.expose_key()], chosen, &mut rng).unwrap();
+    let relation = <Bk<B, T>>::identifier_relation(&params, &newcomer.id().0, &x0).unwrap();
+    let proof =
+        fiat_shamir::prove(&relation, &[newcomer.expose_key().0], chosen, &mut rng).unwrap();
     assert!(fiat_shamir::verify(&relation, chosen, &proof));
     let bogus = AttestationRequest {
         id: *newcomer.id(),
@@ -1666,7 +1711,8 @@ fn contexts<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8], seed
     );
     let (show, witness) = show_and_witness(pcreds, hvk, of(&dep.members[0]), &mut rng);
     let xq = pcreds.recipient_point(&vk, newcomer.id()).unwrap();
-    let relation = <Bk<B, T>>::attestation_relation(&params, &vk, &show, &att0.tag, &xq).unwrap();
+    let relation =
+        <Bk<B, T>>::attestation_relation(&params, &vk, &show, &att0.tag.0, &xq.0).unwrap();
     for ctx in [
         chosen.as_slice(),
         &pcreds.identifier_context(b"a0", b"attester@example"),
@@ -1794,8 +1840,9 @@ fn contexts<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u8], seed
         );
     }
     let relation =
-        <Bk<B, T>>::issuance_relation(&params, &vk, &message.request, newcomer.id(), &x0).unwrap();
-    let witness = [*newcomer.expose_key(), *state.expose_tape()];
+        <Bk<B, T>>::issuance_relation(&params, &vk, &message.request, &newcomer.id().0, &x0)
+            .unwrap();
+    let witness = [newcomer.expose_key().0, state.expose_tape().0];
     let proof = fiat_shamir::prove(&relation, &witness, chosen, &mut rng).unwrap();
     assert!(fiat_shamir::verify(&relation, chosen, &proof));
     let bogus = CredentialRequest {
@@ -1890,19 +1937,19 @@ fn one_credential_one_tag<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     let newcomer = pcreds.register(hvk, &mut rng).unwrap();
     let xq = pcreds.recipient_point(&vk, newcomer.id()).unwrap();
     let ctx = pcreds.attestation_context(&vk).unwrap();
-    let tag_of = |key: &Fr| <Bk<B, T> as Backend>::tag(&params, key, &xq).unwrap();
+    let tag_of = |key: &Fr| <Bk<B, T> as Backend>::tag(&params, &WireScalar(*key), &xq).unwrap();
 
     let (show, witness) = show_and_witness(pcreds, hvk, of(&dep.members[0]), &mut rng);
     let own = tag_of(&witness[0]);
     assert!(
-        <Bk<B, T>>::attestation_relation(&params, &vk, &show, &own, &xq)
+        <Bk<B, T>>::attestation_relation(&params, &vk, &show, &own.0, &xq.0)
             .unwrap()
             .is_satisfied_by(&witness)
     );
     for _ in 0..3 {
-        let key = Fr::rand(&mut rng);
+        let key = Fr::uniform(&mut rng);
         let relation =
-            <Bk<B, T>>::attestation_relation(&params, &vk, &show, &tag_of(&key), &xq).unwrap();
+            <Bk<B, T>>::attestation_relation(&params, &vk, &show, &tag_of(&key).0, &xq.0).unwrap();
         let mut claimed = witness.clone();
         claimed[0] = key;
         for w in [&witness, &claimed] {
@@ -1914,7 +1961,7 @@ fn one_credential_one_tag<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
         }
     }
     // the credential claimed for another key through `attest`
-    let impostor = pcreds.user(hvk, Fr::rand(&mut rng)).unwrap();
+    let impostor = pcreds.user(hvk, WireScalar(Fr::uniform(&mut rng))).unwrap();
     let pending = pending_for(pcreds, hvk, &newcomer, b"impostor", &mut rng);
     match pcreds.attest(hvk, &impostor, &dep.members[0].cred, pending, &mut rng) {
         Err(e) => {
@@ -1923,7 +1970,7 @@ fn one_credential_one_tag<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
         }
         Ok(att) => {
             assert!(!B::CLAUSES_BIND_THE_KEY);
-            assert_eq!(att.tag, tag_of(impostor.expose_key()));
+            assert_eq!(att.tag, tag_of(&impostor.expose_key().0));
             assert_eq!(
                 pcreds.check_attestation(hvk, newcomer.id(), &att),
                 Err(Error::InvalidCredential)
@@ -1939,7 +1986,7 @@ fn one_credential_one_tag<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     );
     for _ in 0..3 {
         let att = Attestation {
-            tag: tag_of(&Fr::rand(&mut rng)),
+            tag: tag_of(&Fr::uniform(&mut rng)),
             ..honest.clone()
         };
         assert_eq!(
@@ -2002,9 +2049,23 @@ fn one_credential_one_tag_bbs_dy() {
 // The scalar sampler
 // ---------------------------------------------------------------------------------------------
 
+/// A 256-bit integer as little-endian 64-bit limbs.
+type U256 = [u64; 4];
+
+/// The canonical integer of a scalar.
+fn limbs(x: &Fr) -> U256 {
+    let le = x.to_le_bytes();
+    core::array::from_fn(|i| u64::from_le_bytes(le[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+/// `a < b` for 256-bit integers.
+fn less(a: &U256, b: &U256) -> bool {
+    a.iter().rev().cmp(b.iter().rev()) == core::cmp::Ordering::Less
+}
+
 /// The value of a 256-bit integer as an `f64` (relative error below `2^{-52}`).
-fn to_f64(x: &BigInt<4>) -> f64 {
-    x.0.iter().rev().fold(0.0, |acc, &limb| {
+fn to_f64(x: &U256) -> f64 {
+    x.iter().rev().fold(0.0, |acc, &limb| {
         acc * 18_446_744_073_709_551_616.0 + limb as f64
     })
 }
@@ -2036,20 +2097,33 @@ const BIAS_SAMPLES: usize = 5000;
 /// `δ` is `6.5` standard deviations of `p̂` under `p_0`). The test is seeded, so its outcome is
 /// fixed; the bounds are the probability that an unlucky seed would have failed it.
 ///
-/// Measured: arkworks `UniformRand` for `Fr` (rejection sampling on the Montgomery limbs),
+/// Measured: `ScalarField::uniform` for `Fr` (rejection sampling on the canonical bytes),
 /// `usk` from `Register` for both tags, `τ` from `request_credential`
 /// ([`IssuanceState::expose_tape`]), and, as the control that the test detects what it is for,
 /// the biased reduction of 32 uniform bytes.
 #[test]
 fn scalar_sampler_is_not_the_biased_reduction() {
     // r, and c = 2^256 mod r = 2^256 − 2r
-    let r = Fr::MODULUS;
-    let mut two_r = r;
-    assert!(!two_r.mul2(), "2r < 2^256");
-    let mut c = BigInt::<4>::zero();
-    assert!(c.sub_with_borrow(&two_r), "0 − 2r wraps to 2^256 − 2r");
-    assert!(c < r, "⌊2^256/r⌋ = 2");
-    assert_eq!(c, Fr::from(2u64).pow([256u64]).into_bigint());
+    let be = Fr::modulus_be();
+    let r: U256 = core::array::from_fn(|i| {
+        u64::from_be_bytes(be[24 - 8 * i..32 - 8 * i].try_into().unwrap())
+    });
+    let (mut two_r, mut carry) = ([0u64; 4], 0u64);
+    for i in 0..4 {
+        two_r[i] = (r[i] << 1) | carry;
+        carry = r[i] >> 63;
+    }
+    assert_eq!(carry, 0, "2r < 2^256");
+    let (mut c, mut borrow) = ([0u64; 4], false);
+    for i in 0..4 {
+        let (d, b1) = 0u64.overflowing_sub(two_r[i]);
+        let (d, b2) = d.overflowing_sub(u64::from(borrow));
+        c[i] = d;
+        borrow = b1 || b2;
+    }
+    assert!(borrow, "0 − 2r wraps to 2^256 − 2r");
+    assert!(less(&c, &r), "⌊2^256/r⌋ = 2");
+    assert_eq!(c, limbs(&Fr::from(2u64).pow_vartime(&[256, 0, 0, 0])));
     let p0 = to_f64(&c) / to_f64(&r);
     let p1 = 3.0 * to_f64(&c) / 2f64.powi(256);
     assert!((p0 - 0.208).abs() < 0.001, "the paper's 20.8%: {p0}");
@@ -2061,7 +2135,7 @@ fn scalar_sampler_is_not_the_biased_reduction() {
     assert!(miss < 1e-7, "miss bound {miss}");
     let below = |samples: &[Fr]| {
         assert_eq!(samples.len(), BIAS_SAMPLES);
-        samples.iter().filter(|x| x.into_bigint() < c).count() as f64 / n
+        samples.iter().filter(|x| less(&limbs(x), &c)).count() as f64 / n
     };
     let uniform = |what: &str, samples: &[Fr]| {
         let p = below(samples);
@@ -2073,8 +2147,8 @@ fn scalar_sampler_is_not_the_biased_reduction() {
     };
 
     let mut rng = StdRng::seed_from_u64(0xad5a_0001);
-    let samples: Vec<Fr> = (0..BIAS_SAMPLES).map(|_| Fr::rand(&mut rng)).collect();
-    uniform("UniformRand", &samples);
+    let samples: Vec<Fr> = (0..BIAS_SAMPLES).map(|_| Fr::uniform(&mut rng)).collect();
+    uniform("ScalarField::uniform", &samples);
 
     let pcreds = Pcreds::<PS, DDH>::setup(b"adv/sampler/ddh").unwrap();
     let mut rng = StdRng::seed_from_u64(0xad5a_0002);
@@ -2083,7 +2157,7 @@ fn scalar_sampler_is_not_the_biased_reduction() {
         .key()
         .clone();
     let samples: Vec<Fr> = (0..BIAS_SAMPLES)
-        .map(|_| *pcreds.register(&hvk, &mut rng).unwrap().expose_key())
+        .map(|_| pcreds.register(&hvk, &mut rng).unwrap().expose_key().0)
         .collect();
     uniform("usk (Register, Tag_DDH)", &samples);
 
@@ -2092,7 +2166,7 @@ fn scalar_sampler_is_not_the_biased_reduction() {
     let helper = pcreds.helper_keygen(Policy::threshold(1).unwrap(), &mut rng);
     let hvk = helper.key().clone();
     let samples: Vec<Fr> = (0..BIAS_SAMPLES)
-        .map(|_| *pcreds.register(&hvk, &mut rng).unwrap().expose_key())
+        .map(|_| pcreds.register(&hvk, &mut rng).unwrap().expose_key().0)
         .collect();
     uniform("usk (Register, Tag_DY)", &samples);
 
@@ -2102,7 +2176,7 @@ fn scalar_sampler_is_not_the_biased_reduction() {
             let (_, state) = pcreds
                 .request_credential(helper.key(), &user, Vec::new(), b"tau", &mut rng)
                 .unwrap();
-            *state.expose_tape()
+            state.expose_tape().0
         })
         .collect();
     uniform("τ (request_credential)", &samples);
@@ -2113,7 +2187,7 @@ fn scalar_sampler_is_not_the_biased_reduction() {
         .map(|_| {
             let mut bytes = [0u8; 32];
             rng.fill_bytes(&mut bytes);
-            Fr::from_le_bytes_mod_order(&bytes)
+            Fr::reduce_le(&bytes)
         })
         .collect();
     let p = below(&samples);
@@ -2194,7 +2268,7 @@ fn small_order_components<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
 
     // id_Q
     let bad = AttestationRequest {
-        id: request.id + shift,
+        id: WireElement(request.id.0 + shift),
         ..request
     };
     assert_eq!(
@@ -2205,11 +2279,11 @@ fn small_order_components<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     );
     assert_eq!(
         dep.pcreds
-            .check_attestation(&dep.hvk, &(*newcomer.id() + shift), &att0),
+            .check_attestation(&dep.hvk, &WireElement(newcomer.id().0 + shift), &att0),
         Err(Error::InvalidGroupElement("id_Q"))
     );
     let bad = CredentialRequest {
-        id: message.id + shift,
+        id: WireElement(message.id.0 + shift),
         ..message.clone()
     };
     assert_eq!(
@@ -2219,7 +2293,7 @@ fn small_order_components<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
 
     // t: rejected, and never a distinct tag
     let shifted = Attestation {
-        tag: att0.tag + shift,
+        tag: WireElement(att0.tag.0 + shift),
         ..att0.clone()
     };
     assert_eq!(
@@ -2306,7 +2380,7 @@ fn small_order_components<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     let base = &dep.pcreds.params().base;
     for bad in B::credential_variants(cred.as_inner(), shift) {
         assert!(
-            B::pairing_equation(base, dep.hvk.vk(), user.expose_key(), &bad),
+            B::pairing_equation(base, dep.hvk.vk(), &user.expose_key().0, &bad),
             "the pairing equation is blind to the component of order 3"
         );
         assert_eq!(
@@ -2380,14 +2454,18 @@ fn small_order_forgeries<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     let xq = pcreds.recipient_point(&vk, newcomer.id()).unwrap();
     let ctx = pcreds.attestation_context(&vk).unwrap();
     let (show, witness) = show_and_witness(pcreds, hvk, of(&dep.members[0]), &mut rng);
-    let tag = honest.tag + shift;
-    let relation = <Bk<B, T>>::attestation_relation(&params, &vk, &show, &tag, &xq).unwrap();
+    let tag = honest.tag.0 + shift;
+    let relation = <Bk<B, T>>::attestation_relation(&params, &vk, &show, &tag, &xq.0).unwrap();
     let proof = forge_small_order(&relation, &witness, &ctx, &mut rng);
     assert!(
         fiat_shamir::verify(&relation, &ctx, &proof),
         "the bare check accepts"
     );
-    let second = Attestation { tag, show, proof };
+    let second = Attestation {
+        tag: WireElement(tag),
+        show,
+        proof,
+    };
     assert_eq!(
         pcreds.check_attestation(hvk, newcomer.id(), &second),
         Err(Error::InvalidGroupElement("t"))
@@ -2414,20 +2492,20 @@ fn small_order_forgeries<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
 
     // a second credential for one key
     let member = &dep.members[0].user;
-    let usk = *member.expose_key();
-    let x0 = *hvk.identifier_point();
-    let id = *member.id() + shift;
+    let usk = member.expose_key().0;
+    let x0 = hvk.identifier_point().0;
+    let id = member.id().0 + shift;
     let (request, tau) =
-        <Bk<B, T> as Backend>::prepare_issue(&params, &vk, &usk, &mut rng).unwrap();
+        <Bk<B, T> as Backend>::prepare_issue(&params, &vk, &WireScalar(usk), &mut rng).unwrap();
     let relation = <Bk<B, T>>::issuance_relation(&params, &vk, &request, &id, &x0).unwrap();
     let ctx = pcreds.issuance_context(&vk, b"again", &[]).unwrap();
-    let proof = forge_small_order(&relation, &[usk, tau], &ctx, &mut rng);
+    let proof = forge_small_order(&relation, &[usk, tau.0], &ctx, &mut rng);
     assert!(
         fiat_shamir::verify(&relation, &ctx, &proof),
         "the bare check accepts"
     );
     let message = CredentialRequest {
-        id,
+        id: WireElement(id),
         attestations: Vec::new(),
         request,
         proof,
@@ -2447,7 +2525,15 @@ fn small_order_forgeries<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(
     );
     assert_eq!(
         pcreds
-            .receive_attestation_request(hvk, &AttestationRequest { id, proof }, b"s", b"c")
+            .receive_attestation_request(
+                hvk,
+                &AttestationRequest {
+                    id: WireElement(id),
+                    proof,
+                },
+                b"s",
+                b"c",
+            )
             .err(),
         Some(Error::InvalidGroupElement("id_Q"))
     );
@@ -2547,11 +2633,11 @@ fn decoders_reject_off_subgroup_points<B: AdversarialBase, T: ProtocolTag<G1> + 
     let refused = |result: Result<(), Error>| matches!(result, Err(Error::Serialization(_)));
 
     // AttestationRequest: id_Q
-    let compact = shifted_in(&request.to_compact_bytes().unwrap(), &request.id);
+    let compact = shifted_in(&request.to_compact_bytes().unwrap(), &request.id.0);
     assert!(refused(
         Request::<B, T>::from_compact_bytes(&compact).map(drop)
     ));
-    let canonical = shifted_in(&serialization::to_bytes(&request).unwrap(), &request.id);
+    let canonical = shifted_in(&serialization::to_bytes(&request).unwrap(), &request.id.0);
     assert!(refused(
         serialization::from_bytes::<Request<B, T>>(&canonical).map(drop)
     ));
@@ -2565,13 +2651,17 @@ fn decoders_reject_off_subgroup_points<B: AdversarialBase, T: ProtocolTag<G1> + 
 
     // Attestation: t and every element of the show
     let mut elements = vec![(att.tag, "t")];
-    elements.extend(B::show_elements(&att.show).into_iter().map(|p| (p, "σ*")));
+    elements.extend(
+        B::show_elements(&att.show)
+            .into_iter()
+            .map(|p| (WireElement(p), "σ*")),
+    );
     for (element, what) in &elements {
-        let compact = shifted_in(&att.to_compact_bytes().unwrap(), element);
+        let compact = shifted_in(&att.to_compact_bytes().unwrap(), &element.0);
         assert!(refused(
             Attestation::<Bk<B, T>>::from_compact_bytes(&compact).map(drop)
         ));
-        let canonical = shifted_in(&serialization::to_bytes(&att).unwrap(), element);
+        let canonical = shifted_in(&serialization::to_bytes(&att).unwrap(), &element.0);
         assert!(refused(
             serialization::from_bytes::<Attestation<Bk<B, T>>>(&canonical).map(drop)
         ));
@@ -2589,16 +2679,19 @@ fn decoders_reject_off_subgroup_points<B: AdversarialBase, T: ProtocolTag<G1> + 
     for a in &message.attestations {
         elements.push((a.tag, Error::InvalidProof));
         for p in B::show_elements(&a.show) {
-            elements.push((p, Error::InvalidProof));
+            elements.push((WireElement(p), Error::InvalidProof));
         }
     }
-    elements.push((message.request.0, Error::InvalidGroupElement("Ĉ")));
+    elements.push((
+        WireElement(message.request.0),
+        Error::InvalidGroupElement("Ĉ"),
+    ));
     for (element, expected) in &elements {
-        let compact = shifted_in(&message.to_compact_bytes().unwrap(), element);
+        let compact = shifted_in(&message.to_compact_bytes().unwrap(), &element.0);
         assert!(refused(
             CredentialRequest::<Bk<B, T>>::from_compact_bytes(&compact).map(drop)
         ));
-        let canonical = shifted_in(&serialization::to_bytes(&message).unwrap(), element);
+        let canonical = shifted_in(&serialization::to_bytes(&message).unwrap(), &element.0);
         assert!(refused(
             serialization::from_bytes::<CredentialRequest<Bk<B, T>>>(&canonical).map(drop)
         ));
@@ -2678,7 +2771,7 @@ fn unvalidated_secrets_are_rechecked() {
     let dep = Deployment::<B, T>::new(b"adv/stored", 1, 0xad5d_0001);
     let mut rng = StdRng::seed_from_u64(0xad5d_0002);
     let user = dep.pcreds.register(&dep.hvk, &mut rng).unwrap();
-    let bytes = shifted_in(&user.to_bytes().unwrap(), user.id());
+    let bytes = shifted_in(&user.to_bytes().unwrap(), &user.id().0);
     assert!(serialization::from_bytes::<User<Bk<B, T>>>(&bytes).is_err());
     let stored = User::<Bk<B, T>>::deserialize_compressed_unchecked(&bytes[..]).unwrap();
     assert_eq!(
@@ -2691,7 +2784,7 @@ fn unvalidated_secrets_are_rechecked() {
         .pcreds
         .request_credential(&dep.hvk, &user, Vec::new(), b"r", &mut rng)
         .unwrap();
-    let bytes = shifted_in(&state.to_bytes().unwrap(), user.id());
+    let bytes = shifted_in(&state.to_bytes().unwrap(), &user.id().0);
     assert!(serialization::from_bytes::<IssuanceState<Bk<B, T>>>(&bytes).is_err());
     let stored = IssuanceState::<Bk<B, T>>::deserialize_compressed_unchecked(&bytes[..]).unwrap();
     let pre = B::random_pre_credential(&mut rng);
@@ -2719,18 +2812,18 @@ fn malformed(proof: &FSProof<Fr>, rng: &mut StdRng) -> Vec<FSProof<Fr>> {
         with(proof.challenge, proof.responses[..n - 1].to_vec()),
         with(
             proof.challenge,
-            [proof.responses.clone(), vec![Fr::one()]].concat(),
+            [proof.responses.clone(), vec![Fr::ONE]].concat(),
         ),
-        with(proof.challenge, vec![Fr::one(); 32]),
-        with(Fr::zero(), proof.responses.clone()),
-        with(Fr::zero(), vec![Fr::zero(); n]),
-        with(proof.challenge + Fr::one(), proof.responses.clone()),
-        with(Fr::rand(rng), proof.responses.clone()),
-        with(proof.challenge, vec![Fr::zero(); n]),
+        with(proof.challenge, vec![Fr::ONE; 32]),
+        with(Fr::ZERO, proof.responses.clone()),
+        with(Fr::ZERO, vec![Fr::ZERO; n]),
+        with(proof.challenge + Fr::ONE, proof.responses.clone()),
+        with(Fr::uniform(rng), proof.responses.clone()),
+        with(proof.challenge, vec![Fr::ZERO; n]),
     ];
     for i in 0..n {
         let mut responses = proof.responses.clone();
-        responses[i] += Fr::one();
+        responses[i] += Fr::ONE;
         out.push(with(proof.challenge, responses));
     }
     out
@@ -2871,7 +2964,7 @@ fn malformed_proofs<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label: &[u
         Attestation::<Bk<B, T>>::from_compact_bytes(&bytes[..bytes.len() - 32]),
         Err(Error::Serialization(_))
     ));
-    let longer = [bytes.clone(), Fr::one().to_bytes().unwrap()].concat();
+    let longer = [bytes.clone(), Fr::ONE.to_le_vec()].concat();
     assert_eq!(
         Attestation::<Bk<B, T>>::from_compact_bytes(&longer).err(),
         Some(Error::TrailingBytes)
@@ -2935,12 +3028,12 @@ fn garbage_never_panics<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label:
 
     for round in 0..GARBAGE_ROUNDS {
         let id = match round % 3 {
-            0 => G1::rand(&mut rng),
-            1 => G1::zero(),
-            _ => G1::generator(),
+            0 => G1::uniform(&mut rng),
+            1 => G1::IDENTITY,
+            _ => G1::GENERATOR,
         };
         let request = AttestationRequest::<Bk<B, T>> {
-            id,
+            id: WireElement(id),
             proof: random_proof(n_id, &mut rng),
         };
         assert!(
@@ -2949,9 +3042,13 @@ fn garbage_never_panics<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label:
                 .is_err()
         );
         let att = random_attestation::<B, T>(&mut rng);
-        assert!(dep.pcreds.check_attestation(&dep.hvk, &id, &att).is_err());
+        assert!(
+            dep.pcreds
+                .check_attestation(&dep.hvk, &WireElement(id), &att)
+                .is_err()
+        );
         let mut message = random_request::<B, T>(2, &mut rng);
-        message.id = id;
+        message.id = WireElement(id);
         assert!(
             dep.pcreds
                 .evaluate_request(&dep.helper, &message, b"r")
@@ -2964,11 +3061,11 @@ fn garbage_never_panics<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label:
         assert!(dep.pcreds.check_membership(&dep.hvk, b"m", &proof).is_err());
         // the identity everywhere
         let zero = Attestation::<Bk<B, T>> {
-            tag: G1::zero(),
+            tag: WireElement(G1::IDENTITY),
             show: B::zero_show(),
             proof: FSProof {
-                challenge: Fr::zero(),
-                responses: vec![Fr::zero(); <Bk<B, T>>::responses(ProofKind::Attestation)],
+                challenge: Fr::ZERO,
+                responses: vec![Fr::ZERO; <Bk<B, T>>::responses(ProofKind::Attestation)],
             },
         };
         assert!(
@@ -2977,12 +3074,12 @@ fn garbage_never_panics<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label:
                 .is_err()
         );
         let zero_message = CredentialRequest::<Bk<B, T>> {
-            id: G1::zero(),
+            id: WireElement(G1::IDENTITY),
             attestations: vec![zero.clone(), zero],
-            request: predicate_credential_system::pcreds::pairing::G1Request(G1::zero()),
+            request: predicate_credential_system::pcreds::pairing::G1Request(G1::IDENTITY),
             proof: FSProof {
-                challenge: Fr::zero(),
-                responses: vec![Fr::zero(); <Bk<B, T>>::responses(ProofKind::Issuance)],
+                challenge: Fr::ZERO,
+                responses: vec![Fr::ZERO; <Bk<B, T>>::responses(ProofKind::Issuance)],
             },
         };
         assert!(
@@ -2993,8 +3090,8 @@ fn garbage_never_panics<B: AdversarialBase, T: ProtocolTag<G1> + 'static>(label:
         let zero_proof = MembershipProof::<Bk<B, T>> {
             show: B::zero_show(),
             proof: FSProof {
-                challenge: Fr::zero(),
-                responses: vec![Fr::zero(); n_prove],
+                challenge: Fr::ZERO,
+                responses: vec![Fr::ZERO; n_prove],
             },
         };
         assert!(
@@ -3406,7 +3503,7 @@ fn other_deployments_and_helpers<B: AdversarialBase, T: ProtocolTag<G1> + 'stati
         .expect("a key admissible anywhere");
     let a_member_in_b = b
         .pcreds
-        .user(&b_view, *a.members[0].user.expose_key())
+        .user(&b_view, WireScalar(a.members[0].user.expose_key().0))
         .unwrap();
     let transferred = b.pcreds.credential(
         &b_view,
@@ -3471,10 +3568,10 @@ fn zero_threshold_and_the_attestation_limit() {
     assert_eq!(limited.policy().max_attestations(), Some(2));
 
     let mut message = random_request::<PS, DDH>(3, &mut rng);
-    message.id = G1::zero();
+    message.id = WireElement(G1::IDENTITY);
     message.request.0 += p3();
     for att in &mut message.attestations {
-        att.tag += p3();
+        att.tag.0 += p3();
     }
     assert_eq!(
         dep.pcreds.evaluate_request(&limited, &message, b"r").err(),
@@ -3496,12 +3593,12 @@ fn zero_threshold_and_the_attestation_limit() {
         dep.pcreds.evaluate_request(&limited, &message, b"r").err(),
         Some(Error::InvalidTag)
     );
-    message.id = G1::rand(&mut rng);
+    message.id = WireElement(G1::uniform(&mut rng));
     assert_eq!(
         dep.pcreds.evaluate_request(&limited, &message, b"r").err(),
         Some(Error::InvalidGroupElement("Ĉ"))
     );
-    message.request.0 = G1::rand(&mut rng);
+    message.request.0 = G1::uniform(&mut rng);
     assert_eq!(
         dep.pcreds.evaluate_request(&limited, &message, b"r").err(),
         Some(Error::InvalidProof)
@@ -3589,7 +3686,7 @@ fn distinct_sources_count_once<B: AdversarialBase, T: ProtocolTag<G1> + 'static>
         assert!(!evaluated.is_valid());
     }
     let mut broken = other.clone();
-    broken.proof.challenge += Fr::one();
+    broken.proof.challenge += Fr::ONE;
     for list in [
         vec![broken.clone(), other.clone()],
         vec![other.clone(), broken],
@@ -3660,13 +3757,13 @@ fn attestations_are_not_transferable<B: AdversarialBase, T: ProtocolTag<G1> + 's
         pcreds.params(),
         hvk.vk(),
         &message.request,
-        victim.id(),
-        hvk.identifier_point(),
+        &victim.id().0,
+        &hvk.identifier_point().0,
     )
     .unwrap();
     // neither the thief's key (the tag clause fails) nor the victim's (the opening of Ĉ fails)
     for usk in [thief.expose_key(), victim.expose_key()] {
-        assert!(!relation.is_satisfied_by(&[*usk, *state.expose_tape()]));
+        assert!(!relation.is_satisfied_by(&[usk.0, state.expose_tape().0]));
     }
     // grafted into the victim's request, an attestation for the thief counts nothing
     let for_thief = attestation_from(pcreds, hvk, of(&dep.members[1]), &thief, b"g", &mut rng);
@@ -3896,19 +3993,19 @@ fn inadmissible_helper_keys_are_refused() {
     let dep = Deployment::<PS, DDH>::new(b"adv/keys/ps", 1, 0xadce_0001);
     let mut rng = StdRng::seed_from_u64(0xadce_0002);
     let vk = dep.hvk.vk().clone();
-    let (g1, g2) = (G1::generator(), G2::generator());
+    let (g1, g2) = (G1::GENERATOR, G2::GENERATOR);
     for bad in [
         PSVerificationKey {
-            y2: G2::zero(),
+            y2: G2::IDENTITY,
             ..vk.clone()
         },
         PSVerificationKey {
-            y1: G1::zero(),
+            y1: G1::IDENTITY,
             ..vk.clone()
         },
         PSVerificationKey {
-            y1: G1::zero(),
-            y2: G2::zero(),
+            y1: G1::IDENTITY,
+            y2: G2::IDENTITY,
             ..vk.clone()
         },
         PSVerificationKey {
@@ -3933,7 +4030,7 @@ fn inadmissible_helper_keys_are_refused() {
     assert!(
         dep.pcreds
             .helper_key(&PSVerificationKey {
-                x2: G2::zero(),
+                x2: G2::IDENTITY,
                 ..vk.clone()
             })
             .is_ok(),
@@ -3941,13 +4038,13 @@ fn inadmissible_helper_keys_are_refused() {
     );
 
     // under (X̃, 1, 1): one credential, tags under any key
-    let x = Fr::rand(&mut rng);
+    let x = Fr::uniform(&mut rng);
     let degenerate = PSVerificationKey::<E> {
         x2: g2 * x,
-        y2: G2::zero(),
-        y1: G1::zero(),
+        y2: G2::IDENTITY,
+        y1: G1::IDENTITY,
     };
-    let u = Fr::rand(&mut rng);
+    let u = Fr::uniform(&mut rng);
     let cred = PSPair::<E> {
         s1: g1 * u,
         s2: g1 * (u * x),
@@ -3958,26 +4055,35 @@ fn inadmissible_helper_keys_are_refused() {
         .recipient_point(&degenerate, newcomer.id())
         .unwrap();
     for _ in 0..3 {
-        let key = Fr::rand(&mut rng);
+        let key = Fr::uniform(&mut rng);
         assert!(<PS as Base<E>>::verify(&(), &degenerate, &key, &cred));
         let (show, omega) = <PS as Base<E>>::rerand(&(), &degenerate, &key, &cred, &mut rng);
         let mut witness = Witness::new();
         witness.push(key);
         <PS as Base<E>>::possession_witness(&cred, &omega, &mut witness);
-        let tag = <Bk<PS, DDH> as Backend>::tag(dep.pcreds.params(), &key, &xq).unwrap();
+        let tag =
+            <Bk<PS, DDH> as Backend>::tag(dep.pcreds.params(), &WireScalar(key), &xq).unwrap();
         assert!(
-            <Bk<PS, DDH>>::attestation_relation(dep.pcreds.params(), &degenerate, &show, &tag, &xq)
-                .unwrap()
-                .is_satisfied_by(&witness)
+            <Bk<PS, DDH>>::attestation_relation(
+                dep.pcreds.params(),
+                &degenerate,
+                &show,
+                &tag.0,
+                &xq.0
+            )
+            .unwrap()
+            .is_satisfied_by(&witness)
         );
     }
 
     // Σ-BBS
     let bbs = Pcreds::<BBS, DDH>::setup(b"adv/keys/bbs").unwrap();
-    assert!(bbs.helper_key(&BBSVerificationKey(G2::zero())).is_ok());
+    assert!(bbs.helper_key(&BBSVerificationKey(G2::IDENTITY)).is_ok());
     assert_eq!(
-        bbs.helper_key(&BBSVerificationKey(G2::rand(&mut rng) + g2_off_subgroup()))
-            .err(),
+        bbs.helper_key(&BBSVerificationKey(
+            G2::uniform(&mut rng) + g2_off_subgroup()
+        ))
+        .err(),
         Some(Error::InvalidGroupElement("hvk"))
     );
 }
@@ -3998,7 +4104,10 @@ fn tag_dy_undefined_points() {
         .pcreds
         .recipient_point(dep.hvk.vk(), newcomer.id())
         .unwrap();
-    let unlucky = dep.pcreds.user(&dep.hvk, -xq).expect("−x_Q + x_0 ≠ 0");
+    let unlucky = dep
+        .pcreds
+        .user(&dep.hvk, WireScalar(-xq.0))
+        .expect("−x_Q + x_0 ≠ 0");
     let cred = dep.admit_root(&unlucky).unwrap();
     let pending = pending_for(&dep.pcreds, &dep.hvk, &newcomer, b"u", &mut rng);
     assert_eq!(
@@ -4022,15 +4131,15 @@ fn tag_dy_undefined_points() {
     );
     assert_eq!(
         dep.pcreds
-            .user(&dep.hvk, -*dep.hvk.identifier_point())
+            .user(&dep.hvk, WireScalar(-dep.hvk.identifier_point().0))
             .err(),
         Some(Error::UndefinedTag)
     );
 }
 
-/// A degenerate RNG that replays the four Montgomery limbs of one field element forever: every
-/// call of `Fr::rand` on it returns that element (arkworks samples the limbs and rejects values
-/// `≥ r`).
+/// A degenerate RNG that replays the four little-endian limbs of one field element forever:
+/// every call of `ScalarField::uniform` on it returns that element (the sampler reads 32 bytes
+/// and rejects values `≥ r`).
 struct Replay {
     limbs: [u64; 4],
     calls: usize,
@@ -4076,24 +4185,30 @@ fn register_fails_on_an_undefined_identifier() {
         .helper_keygen(Policy::threshold(1).unwrap(), &mut rng)
         .key()
         .clone();
-    let bad = -*hvk.identifier_point();
+    let bad = -hvk.identifier_point().0;
     let mut replay = Replay {
-        limbs: bad.0.0,
+        limbs: limbs(&bad),
         calls: 0,
     };
-    assert_eq!(Fr::rand(&mut replay), bad, "the RNG replays −x_0");
+    assert_eq!(Fr::uniform(&mut replay), bad, "the RNG replays −x_0");
     replay.calls = 0;
     assert_eq!(
         pcreds.register(&hvk, &mut replay).err(),
         Some(Error::UndefinedTag)
     );
     assert_eq!(replay.calls, 4, "one sample of four limbs, no restart");
-    assert_eq!(pcreds.user(&hvk, bad).err(), Some(Error::UndefinedTag));
+    assert_eq!(
+        pcreds.user(&hvk, WireScalar(bad)).err(),
+        Some(Error::UndefinedTag)
+    );
     let other = pcreds
         .helper_keygen(Policy::threshold(1).unwrap(), &mut rng)
         .key()
         .clone();
-    assert!(pcreds.user(&other, bad).is_ok(), "another key, another x_0");
+    assert!(
+        pcreds.user(&other, WireScalar(bad)).is_ok(),
+        "another key, another x_0"
+    );
 }
 
 /// Received public parameters are accepted only if they are what `Setup` derives from their own
@@ -4139,7 +4254,7 @@ fn received_parameters_must_be_derived() {
         "the parameters are not derived from the label"
     );
     let mut params = pp.params.clone();
-    params.base.h0 = G1::zero();
+    params.base.h0 = G1::IDENTITY;
     assert_eq!(
         Scheme::setup_with_params(label, params).err(),
         Some(Error::DegenerateInput("BBS generators"))
@@ -4150,7 +4265,7 @@ fn received_parameters_must_be_derived() {
 
     // a degenerate Tag_DY
     type DyScheme = Pcreds<PS, DY>;
-    let identity = G1::zero().to_bytes().unwrap();
+    let identity = G1::IDENTITY.encoded();
     assert!(serialization::from_bytes::<DY>(&identity).is_err());
     let degenerate = DY::deserialize_compressed_unchecked(&identity[..]).unwrap();
     assert!(!degenerate.is_well_formed());
@@ -4202,25 +4317,25 @@ fn public_checks_in_the_attestation_verifier<B: AdversarialBase, T: ProtocolTag<
 ) {
     let dep = Deployment::<B, T>::new(label, 2, seed);
     let mut rng = StdRng::seed_from_u64(seed ^ 0x1e55);
-    let identity = G1::zero().to_bytes().unwrap();
+    let identity = G1::IDENTITY.encoded();
     assert_eq!(identity[0], 0xc0);
     assert!(identity[1..].iter().all(|byte| *byte == 0));
-    assert!(G1::from_bytes(&identity).unwrap().is_zero());
+    assert_eq!(G1::read_encoded(&identity), Some(G1::IDENTITY));
     assert!(matches!(
-        G1::from_bytes(&[0u8; 48]),
+        WireElement::<G1>::from_bytes(&[0u8; 48]),
         Err(Error::Serialization(_))
     ));
 
     let newcomer = dep.pcreds.register(&dep.hvk, &mut rng).unwrap();
     let mut forged = Vec::new();
     for _ in 0..2 {
-        let key = Fr::rand(&mut rng);
+        let key = Fr::uniform(&mut rng);
         let (show, extra) = B::credential_free_show(&dep.pcreds.params().base, &key, &mut rng);
         let witness: Vec<Fr> = core::iter::once(key).chain(extra).collect();
         let att = cheat_attestation(
             &dep.pcreds,
             &dep.hvk,
-            newcomer.id(),
+            &newcomer.id().0,
             show.clone(),
             &witness,
             &mut rng,
@@ -4268,31 +4383,30 @@ fn public_checks_in_the_attestation_verifier_bbs_dy() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A second pairing
+// Another hash-to-group oracle
 // ---------------------------------------------------------------------------------------------
 
-/// `G_1` of BN254.
-type BnG1 = <Bn254 as Pairing>::G1;
-/// The scalar field of BN254.
-type BnFr = <Bn254 as Pairing>::ScalarField;
-/// `Tag_DDH` over BN254 `G_1`.
+/// `G_1` of the pairing of these runs.
+type BnG1 = <Bls12_381 as Pairing>::G1;
+/// Its scalar field.
+type BnFr = <Bls12_381 as Pairing>::Scalar;
+/// `Tag_DDH` over `G_1` with the oracle `H`.
 type DDH2<H> = kiprf::DDH<BnG1, H>;
-/// `Tag_DY` over BN254 `G_1`.
+/// `Tag_DY` over `G_1` with the oracle `H`.
 type DY2<H> = kiprf::DY<BnG1, H>;
 
-/// A1 over a second pairing, BN254: the credential-free forgeries and the identity tag are
-/// rejected by the same checks as over BLS12-381 (the negative half of the conformance flows of
-/// the earlier construction, which ran over both curves). arkworks
-/// ships no hash-to-curve suite for BN254, so `htag` and the generators of `Σ-BBS` come from the
-/// INSECURE test oracle [`InsecureExponentHasher`] (known discrete logarithms): the runs show
-/// that the library code is generic over the pairing, not that BN254 is a supported
-/// deployment. The forgeries do not use the known logarithms.
-fn a1_over_bn254<B: Base<Bn254>, T: ProtocolTag<BnG1> + 'static>(
+/// A1 with another hash-to-group oracle: the credential-free forgeries and the identity tag are
+/// rejected by the same checks when `htag` and the generators of `Σ-BBS` come from the INSECURE
+/// test oracle [`InsecureExponentHasher`] (known discrete logarithms): the runs show that the
+/// library code is generic over the oracle. The forgeries do not use the known logarithms.
+/// (Earlier versions ran these over BN254, a second pairing of arkworks. This crate now implements
+/// BLS12-381 only.)
+fn a1_with_the_test_oracle<B: Base<Bls12_381>, T: ProtocolTag<BnG1> + 'static>(
     label: &[u8],
     seed: u64,
     forgery: impl Fn(&B::Params, &BnFr, &mut StdRng) -> (B::Show, Vec<BnFr>),
 ) {
-    type Backend2<B, T> = PairingBackend<Bn254, B, T>;
+    type Backend2<B, T> = PairingBackend<Bls12_381, B, T>;
     let mut rng = StdRng::seed_from_u64(seed);
     let pcreds = Protocol::<Backend2<B, T>>::setup(label).unwrap();
     let mut helper = pcreds.helper_keygen(Policy::threshold(1).unwrap(), &mut rng);
@@ -4318,11 +4432,11 @@ fn a1_over_bn254<B: Base<Bn254>, T: ProtocolTag<BnG1> + 'static>(
     let ctx = pcreds.attestation_context(hvk.vk()).unwrap();
     let mut tags = Vec::new();
     for _ in 0..2 {
-        let key = BnFr::rand(&mut rng);
+        let key = BnFr::uniform(&mut rng);
         let (show, extra) = forgery(&pcreds.params().base, &key, &mut rng);
-        let tag = <Backend2<B, T> as Backend>::tag(pcreds.params(), &key, &xq).unwrap();
+        let tag = <Backend2<B, T> as Backend>::tag(pcreds.params(), &WireScalar(key), &xq).unwrap();
         let relation =
-            <Backend2<B, T>>::attestation_relation(pcreds.params(), hvk.vk(), &show, &tag, &xq)
+            <Backend2<B, T>>::attestation_relation(pcreds.params(), hvk.vk(), &show, &tag.0, &xq.0)
                 .unwrap();
         let witness: Vec<BnFr> = core::iter::once(key).chain(extra).collect();
         let proof = fiat_shamir::prove(&relation, &witness, &ctx, &mut rng)
@@ -4337,7 +4451,7 @@ fn a1_over_bn254<B: Base<Bn254>, T: ProtocolTag<BnG1> + 'static>(
     }
     assert_ne!(tags[0], tags[1]);
     let identity = Attestation {
-        tag: BnG1::zero(),
+        tag: WireElement(BnG1::identity()),
         ..honest
     };
     assert_eq!(
@@ -4346,55 +4460,55 @@ fn a1_over_bn254<B: Base<Bn254>, T: ProtocolTag<BnG1> + 'static>(
     );
 }
 
-/// `σ' = (1, 1)` of `Σ-PS` over BN254.
-fn ps_identity_show(_pp: &(), _key: &BnFr, rng: &mut StdRng) -> (PSPair<Bn254>, Vec<BnFr>) {
-    let zero = BnG1::zero();
-    (PSPair { s1: zero, s2: zero }, vec![BnFr::rand(rng)])
+/// `σ' = (1, 1)` of `Σ-PS`.
+fn ps_identity_show(_pp: &(), _key: &BnFr, rng: &mut StdRng) -> (PSPair<Bls12_381>, Vec<BnFr>) {
+    let zero = BnG1::identity();
+    (PSPair { s1: zero, s2: zero }, vec![BnFr::uniform(rng)])
 }
 
-/// `(1, D, D)` of `Σ-BBS` over BN254, `D = B(K, ρ)`; the witness `(ρ, 1, e, 1, 1, v)`.
+/// `(1, D, D)` of `Σ-BBS`, `D = B(K, ρ)`, with the witness `(ρ, 1, e, 1, 1, v)`.
 fn bbs_identity_show(
-    pp: &BBSParams<Bn254>,
+    pp: &BBSParams<Bls12_381>,
     key: &BnFr,
     rng: &mut StdRng,
-) -> (BBSShow<Bn254>, Vec<BnFr>) {
-    let rho = BnFr::rand(rng);
+) -> (BBSShow<Bls12_381>, Vec<BnFr>) {
+    let rho = BnFr::uniform(rng);
     let d = pp.b(key, &rho);
-    let one = BnFr::one();
+    let one = BnFr::ONE;
     let show = BBSShow {
-        a_bar: BnG1::zero(),
+        a_bar: BnG1::identity(),
         b_bar: d,
         d,
     };
     (
         show,
-        vec![rho, one, BnFr::rand(rng), one, one, BnFr::rand(rng)],
+        vec![rho, one, BnFr::uniform(rng), one, one, BnFr::uniform(rng)],
     )
 }
 
 #[test]
-fn a1_over_bn254_ps() {
-    a1_over_bn254::<pairing::PS, DDH2<InsecureExponentHasher>>(
-        b"adv/bn254/ps+ddh",
+fn a1_with_the_test_oracle_ps() {
+    a1_with_the_test_oracle::<pairing::PS, DDH2<InsecureExponentHasher>>(
+        b"adv/oracle/ps+ddh",
         0xadb2_0001,
         ps_identity_show,
     );
-    a1_over_bn254::<pairing::PS, DY2<InsecureExponentHasher>>(
-        b"adv/bn254/ps+dy",
+    a1_with_the_test_oracle::<pairing::PS, DY2<InsecureExponentHasher>>(
+        b"adv/oracle/ps+dy",
         0xadb2_0002,
         ps_identity_show,
     );
 }
 
 #[test]
-fn a1_over_bn254_bbs() {
-    a1_over_bn254::<pairing::BBS<InsecureExponentHasher>, DDH2<InsecureExponentHasher>>(
-        b"adv/bn254/bbs+ddh",
+fn a1_with_the_test_oracle_bbs() {
+    a1_with_the_test_oracle::<pairing::BBS<InsecureExponentHasher>, DDH2<InsecureExponentHasher>>(
+        b"adv/oracle/bbs+ddh",
         0xadb2_0003,
         bbs_identity_show,
     );
-    a1_over_bn254::<pairing::BBS<InsecureExponentHasher>, DY2<InsecureExponentHasher>>(
-        b"adv/bn254/bbs+dy",
+    a1_with_the_test_oracle::<pairing::BBS<InsecureExponentHasher>, DY2<InsecureExponentHasher>>(
+        b"adv/oracle/bbs+dy",
         0xadb2_0004,
         bbs_identity_show,
     );

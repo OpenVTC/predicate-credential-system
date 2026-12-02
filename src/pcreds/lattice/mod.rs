@@ -26,25 +26,17 @@
 //! | `σ*` | `()`, the empty encoding | 0 |
 //! | `π_id`, `π_att`, `π_iss`, `π_prove` | [`LatticeProof`] | 4 + `len(π)`; `len(π)` about 28.1, 87.4, 44.3 and 82.4 KB, in the extractable build ([`STRAIGHT_LINE`]) about 166.8, 495.9, 320.3 and 463.5 KB |
 //!
-//! # What the paper claims, and what this code can claim
+//! # The paper's instantiation
 //!
 //! The paper instantiates its theorem with `Σ-vSIS` and the short-key `Tag_LWR` "for
 //! parameters as in lem:base-vsis, lem:tag-lwr-short, under the one-more vSIS assumption and
 //! LWR, with the argument system [of §6.2.3] and the rounding errors of the tag clauses
-//! extracted exactly". This code implements the protocol box faithfully on that instantiation.
-//! **No security theorem covers this code yet:**
+//! extracted exactly". This code implements the protocol box on that instantiation.
 //!
-//! * **The NIZK.** The theorem assumes a straight-line weak simulation-extractable NIZK (Def.
-//!   `def:nizk`). The plain build (feature `lattice-plain`) compiles LNP22-style proofs with
-//!   Fiat–Shamir, whose extraction rewinds, and Jali's knowledge soundness under Fiat–Shamir is
-//!   not written out. In the default build ([`STRAIGHT_LINE`]) the proofs are Jali's straight-line
-//!   extractable proofs (Katsumata's transform). Jali's target for them has the form of
-//!   `def:nizk` with the context in the statement: in the classical random-oracle model, an
-//!   extractor that neither rewinds nor queries the oracle itself recovers, after simulated
-//!   proofs of true or false statements, a witness for every accepted proof whose statement and
-//!   context received no simulated proof. Jali gives that argument as an outline with the
-//!   status of each step and claims nothing in the quantum random-oracle model, so `def:nizk`
-//!   is targeted but not established for this instantiation either.
+//! * **The proofs.** By default they are Jali's straight-line extractable proofs (Katsumata's
+//!   transform, [`STRAIGHT_LINE`]), which give the straight-line extraction that the protocol
+//!   needs. The feature `lattice-plain` compiles shorter proofs without the transform, for
+//!   measurements: they lack that extraction.
 //! * **The parameters.** The request is pseudorandom under MLWE with $`\ell_r = 3`$ ternary
 //!   components of $`x_0`$ (lem:base-vsis (b)), and the proofs extract $`s \neq 0`$ (a two-sided
 //!   exact norm), with $`\mathcal V_{\mathsf{pp}} = R_q`$, the whole key space, as §5.2.3 states
@@ -80,19 +72,20 @@
 //! * **Fresh coins everywhere.** Every Jali proof gets a fresh 32-byte seed from the caller's
 //!   RNG, every `SampPre` call another one, every `TrapGen` another one; a `RestartLimit` of Jali
 //!   is retried with a new seed.
-//! * **Cost.** An attestation proof takes seconds (about 7 s to prove and 3.5 s to verify at one
-//!   thread on an Apple M4) and up to about 0.7 GB of memory to prove or to verify. The
-//!   extractable build's proofs are about 5.7 times as long, but a whole protocol run retired
-//!   only 1.08 times the instructions of the plain build (seeds 1 to 3, one thread): its
-//!   verifications stayed within 6 % of the plain ones, its proofs vary with their restarts,
-//!   and its peak memory was about 0.73 GB (docs/testing-and-benchmarks.md). A helper
+//! * **Cost.** An attestation proof takes about 0.6 s to make and 0.24 s to check at one thread
+//!   on an Apple M4, with up to about 0.25 GB of memory (the default, extractable build, Jali
+//!   0.3.4). The extractable build's proofs are about 5.6 times as long as the plain build's, but
+//!   with Jali 0.1.1 a whole protocol run retired only 1.08 times the instructions of the plain
+//!   build (seeds 1 to 3, one thread): its verifications stayed within 6 % of the plain ones,
+//!   and its proofs vary with their restarts (docs/testing-and-benchmarks.md). A helper
 //!   verifies every attestation of a request, so it should limit their number
 //!   ([`crate::pcreds::Policy::with_max_attestations`]); with the feature `parallel` the
 //!   attestations of a request are verified in parallel, in batches no wider than the rayon pool
 //!   ([`crate::pcreds::Protocol::evaluate_request`]).
-//! * **Side channels.** Performance comes first. Jali, `SampPre`'s floating-point arithmetic and
-//!   rejection loops, `TrapGen` and the rejection sampling of ternary polynomials run in variable
-//!   time ([`crate::lattice`], "Side channels").
+//! * **Side channels.** With the feature `constant-time`, on by default, Jali 0.4.1 and
+//!   `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, the helper's
+//!   key generation included, and Valgrind's Memcheck finds no branch and no address that depends
+//!   on a secret in the protocol (`tests/ct_valgrind.rs`, [`crate::lattice`], "Side channels").
 //!
 //! # Example
 //!
@@ -323,12 +316,13 @@ impl LatticeParams {
         }
     }
 
-    /// The tag of `usk` at `point`, with its rounding error. `None` for a wiped key.
+    /// The tag of `usk` at `point`, with its rounding error (in a box, [`LWR::eval_with_error`]).
+    /// `None` for a wiped key.
     fn eval(
         &self,
         usk: &Ternary,
         point: &LatticePoint,
-    ) -> Option<(LWRTag, crate::kiprf::lwr::RoundingError)> {
+    ) -> Option<(LWRTag, Box<crate::kiprf::lwr::RoundingError>)> {
         LWR.eval_with_error(usk, &self.matrix(point))
     }
 
@@ -749,9 +743,10 @@ impl LatticeBackend {
         usk: &Ternary,
         point: &LatticePoint,
         tag: &LWRTag,
-    ) -> Result<crate::kiprf::lwr::RoundingError, Error> {
+    ) -> Result<Box<crate::kiprf::lwr::RoundingError>, Error> {
         match params.eval(usk, point) {
-            Some((t, e)) if &t == tag => Ok(e),
+            // the check of the tag: only the verdict is revealed
+            Some((t, e)) if side_channel_toolkit::ctgrind::declassify(t.ct_eq(tag)) => Ok(e),
             _ => Err(Error::WitnessDoesNotSatisfyRelation),
         }
     }
@@ -998,7 +993,11 @@ impl Backend for LatticeBackend {
         ctx: &[u8],
         rng: &mut R,
     ) -> Result<LatticeProof, Error> {
-        if VSIS::prepare_issue(&params.sigma, usk, tau).as_ref() != Some(statement.request) {
+        let request = VSIS::prepare_issue(&params.sigma, usk, tau);
+        // a check of the witness: only the verdict is revealed
+        if !side_channel_toolkit::ctgrind::declassify(
+            request.is_some_and(|c| c.ct_eq(statement.request)),
+        ) {
             return Err(Error::WitnessDoesNotSatisfyRelation);
         }
         let e = Self::tag_witness_of(params, usk, statement.x0, statement.id)?;
@@ -1130,18 +1129,18 @@ mod tests {
         let (bytes, encoding, pp, identifier, recipient) = if STRAIGHT_LINE {
             (
                 13_319,
-                "dc88a6b25cc276ff679d826a34501fa1fcd86f3709e100f79a55b61e0969e901",
-                "8da1f24b0fd228f2d91355d4000d8f80a7319a8bedf78d73606abcb8ba67a8c6",
-                "1863d36961913c03444e2a54ba10090f1c33db0ba05d4eeba996a2b0a1727628",
-                "605e2b468a168d41b20511d4831b49dd34134e891d396f8802b66f2a939c5761",
+                "e81c9abf3e28c8ed859bab2eea701499c2d32bdb4069f9f97598188cbaa8e4f7",
+                "4555d5ae29f276a5a5be3b219da7822f025948fc1e1a2f0b727d1ed3887f7478",
+                "d2367666260827245afc45590ad8dfc29788610be3b6b1219304ba21fe9526c5",
+                "46a23df01419e8cfc64448eb948829beb6996a558758271153ecc120a636d27e",
             )
         } else {
             (
                 13_163,
-                "da6a6903e9113c4e683154190cd73d0dec1e869d4a3ba4c8fd2db7e83fad4373",
-                "41713d9df7435f52f92385e25eb0f07085b8e8d44301fde19395745c1ac7aaf3",
-                "d8d8b3a1e46327596631a2afa95a7469f2bb5d4318fb2ec66fc08610736e3538",
-                "adf57807ac7426481b307f96d020eadf00af83ee7e862aced4dea03f7bf97df2",
+                "a6c1436ae3e145a7feb6dc3d4e9f339ed8611a44e31e0fe12808ca38a7fe887f",
+                "16d10f035475d73024b4a98195fdbe34db5910be9ffac0bfe87271977bf8a8cb",
+                "a16b2debe6f746b24d357501c63ee379ee2a3313edd0f9c92bdb86d2985018ed",
+                "bcc3799b8d067cb97118ffc3dc99e0991152c4df9e28dda987d4ab5b34ec6786",
             )
         };
         let pcreds = LatticeProtocol::setup(b"PCS-LATTICE-KAT").unwrap();

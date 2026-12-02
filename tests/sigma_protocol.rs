@@ -11,15 +11,11 @@
 //! transcripts verify", not as a distributional statement.
 
 #![allow(clippy::upper_case_acronyms)] // naming policy: see src/lib.rs
-use ark_bls12_381::Bls12_381;
-use ark_bn254::Bn254;
-use ark_ec::{
-    PrimeGroup,
-    pairing::{Pairing, PairingOutput},
-};
-use ark_ff::{Field, One, UniformRand, Zero};
+use ff::Field;
+use group::Group;
 use predicate_credential_system::{
     Error,
+    curve::{Bls12_381, Pairing, PrimeGroup, ScalarField},
     hash::duplex_sponge::{DuplexSponge, derive_session_id, squeeze_scalar},
     serialization::WireFormat,
     sigma::{
@@ -60,7 +56,7 @@ impl<E: Pairing> Statement<E> {
 
 struct Fixture<E: Pairing> {
     stmt: Statement<E>,
-    witness: Vec<E::ScalarField>,
+    witness: Vec<E::Scalar>,
 }
 
 /// Variable handles `x_0, …, x_{n-1}`; valid in every relation with at least `n` variables.
@@ -69,26 +65,26 @@ fn vars<E: Pairing>(n: usize) -> Vec<ScalarVar> {
 }
 
 fn rand_g1<E: Pairing>(rng: &mut StdRng) -> E::G1 {
-    E::G1::rand(rng)
+    E::G1::uniform(rng)
 }
 
 fn rand_g2<E: Pairing>(rng: &mut StdRng) -> E::G2 {
-    E::G2::rand(rng)
+    E::G2::uniform(rng)
 }
 
 /// A Pointcheval-Sanders signature `(σ_1, σ_2)` on `(usk, φ)` and its possession clause
 /// `e(σ_1, Ỹ_1)^usk = e(σ_2, g̃) · e(σ_1, X̃ Ỹ_2^φ)^{-1}` in lazy form (§3.2.1, `Possess`).
 fn ps_possession_clause<E: Pairing>(
     usk_var: ScalarVar,
-    usk: E::ScalarField,
+    usk: E::Scalar,
     rng: &mut StdRng,
 ) -> GtEquation<E> {
     let g2 = E::G2::generator();
     let (x, y1, y2, phi) = (
-        E::ScalarField::rand(rng),
-        E::ScalarField::rand(rng),
-        E::ScalarField::rand(rng),
-        E::ScalarField::rand(rng),
+        E::Scalar::uniform(rng),
+        E::Scalar::uniform(rng),
+        E::Scalar::uniform(rng),
+        E::Scalar::uniform(rng),
     );
     let sigma1 = rand_g1::<E>(rng);
     let sigma2 = sigma1 * (x + y1 * usk + y2 * phi);
@@ -101,7 +97,7 @@ fn ps_possession_clause<E: Pairing>(
 /// Two `G_1` equations sharing `x`: `T_1 = P_1^x`, `T_2 = P_2^x P_3^y`.
 fn g1_only<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
     let v = vars::<E>(2);
-    let (x, y) = (E::ScalarField::rand(rng), E::ScalarField::rand(rng));
+    let (x, y) = (E::Scalar::uniform(rng), E::Scalar::uniform(rng));
     let (p1, p2, p3) = (rand_g1::<E>(rng), rand_g1::<E>(rng), rand_g1::<E>(rng));
     Fixture {
         stmt: Statement {
@@ -120,7 +116,7 @@ fn g1_only<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
 /// Two `G_2` equations sharing `y`.
 fn g2_only<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
     let v = vars::<E>(2);
-    let (x, y) = (E::ScalarField::rand(rng), E::ScalarField::rand(rng));
+    let (x, y) = (E::Scalar::uniform(rng), E::Scalar::uniform(rng));
     let (q1, q2) = (rand_g2::<E>(rng), rand_g2::<E>(rng));
     Fixture {
         stmt: Statement {
@@ -139,7 +135,7 @@ fn g2_only<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
 /// One `G_T` equation: the `Σ-PS` possession clause.
 fn gt_only<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
     let v = vars::<E>(1);
-    let usk = E::ScalarField::rand(rng);
+    let usk = E::Scalar::uniform(rng);
     Fixture {
         stmt: Statement {
             num_scalars: 1,
@@ -165,9 +161,9 @@ const USK: usize = 0;
 fn mixed<E: Pairing>(rng: &mut StdRng) -> Fixture<E> {
     let v = vars::<E>(3);
     let (usk, r, e) = (
-        E::ScalarField::rand(rng),
-        E::ScalarField::rand(rng),
-        E::ScalarField::rand(rng),
+        E::Scalar::uniform(rng),
+        E::Scalar::uniform(rng),
+        E::Scalar::uniform(rng),
     );
     let (h, g, y1) = (rand_g1::<E>(rng), rand_g1::<E>(rng), rand_g1::<E>(rng));
     let (q1, q2, q3) = (rand_g2::<E>(rng), rand_g2::<E>(rng), rand_g2::<E>(rng));
@@ -215,9 +211,9 @@ fn completeness<E: Pairing>(seed: u64) {
 
         // interactive, including the degenerate challenges 0 and 1
         for c in [
-            E::ScalarField::rand(&mut rng),
-            E::ScalarField::zero(),
-            E::ScalarField::one(),
+            E::Scalar::uniform(&mut rng),
+            E::Scalar::ZERO,
+            E::Scalar::ONE,
         ] {
             let (a, st) = commit(&rel, &mut rng).unwrap();
             let z = respond(st, &witness, &c).unwrap();
@@ -243,12 +239,6 @@ fn completeness_bls12_381() {
     completeness::<Bls12_381>(0xC0_0001);
 }
 
-/// Generic-curve check: the identical test over a second pairing engine.
-#[test]
-fn completeness_bn254() {
-    completeness::<Bn254>(0xC0_0002);
-}
-
 #[test]
 fn proving_is_reproducible_from_the_seed() {
     let make = || {
@@ -267,12 +257,8 @@ fn simulator<E: Pairing>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     for (name, Fixture { stmt, .. }) in all_fixtures::<E>(&mut rng) {
         let rel = stmt.build(); // the simulator never sees the witness
-        let mut challenges = vec![
-            E::ScalarField::zero(),
-            E::ScalarField::one(),
-            -E::ScalarField::one(),
-        ];
-        challenges.extend((0..4).map(|_| E::ScalarField::rand(&mut rng)));
+        let mut challenges = vec![E::Scalar::ZERO, E::Scalar::ONE, -E::Scalar::ONE];
+        challenges.extend((0..4).map(|_| E::Scalar::uniform(&mut rng)));
         for c in challenges {
             let (a, z) = simulate(&rel, &c, &mut rng).unwrap();
             assert!(
@@ -280,10 +266,7 @@ fn simulator<E: Pairing>(seed: u64) {
                 "{name}: simulated transcript rejected"
             );
             // ... and it is bound to its challenge
-            assert!(
-                !verify(&rel, &a, &(c + E::ScalarField::one()), &z),
-                "{name}"
-            );
+            assert!(!verify(&rel, &a, &(c + E::Scalar::ONE), &z), "{name}");
         }
     }
 }
@@ -291,11 +274,6 @@ fn simulator<E: Pairing>(seed: u64) {
 #[test]
 fn simulated_transcripts_verify_bls12_381() {
     simulator::<Bls12_381>(0x51_0001);
-}
-
-#[test]
-fn simulated_transcripts_verify_bn254() {
-    simulator::<Bn254>(0x51_0002);
 }
 
 /// The simulator also works for FALSE statements (it must: it has no witness to tell them
@@ -307,7 +285,7 @@ fn simulator_works_for_false_statements() {
     stmt.g1[0].image[0].0 += <Bls12_381 as Pairing>::G1::generator();
     let rel = stmt.build();
     assert!(!rel.is_satisfied_by(&witness));
-    let c = <Bls12_381 as Pairing>::ScalarField::rand(&mut rng);
+    let c = <Bls12_381 as Pairing>::Scalar::uniform(&mut rng);
     let (a, z) = simulate(&rel, &c, &mut rng).unwrap();
     assert!(verify(&rel, &a, &c, &z));
 }
@@ -338,10 +316,7 @@ fn extraction<E: Pairing>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     for (name, Fixture { stmt, witness }) in all_fixtures::<E>(&mut rng) {
         let rel = stmt.build();
-        let (c1, c2) = (
-            E::ScalarField::rand(&mut rng),
-            E::ScalarField::rand(&mut rng),
-        );
+        let (c1, c2) = (E::Scalar::uniform(&mut rng), E::Scalar::uniform(&mut rng));
         assert_ne!(c1, c2);
         let (a, z1, z2) = rewind(&rel, &witness, seed ^ 0xABCD, c1, c2);
         assert!(verify(&rel, &a, &c1, &z1) && verify(&rel, &a, &c2, &z2));
@@ -359,11 +334,6 @@ fn extractor_recovers_the_witness_bls12_381() {
     extraction::<Bls12_381>(0xE7_0001);
 }
 
-#[test]
-fn extractor_recovers_the_witness_bn254() {
-    extraction::<Bn254>(0xE7_0002);
-}
-
 /// Witness-preserving AND composition: the variable shared by `G_1`, `G_2` and `G_T` equations
 /// is extracted as ONE value, and that value satisfies each of those equations on its own.
 #[test]
@@ -373,8 +343,8 @@ fn extractor_recovers_one_value_for_the_shared_variable() {
     let Fixture { stmt, witness } = mixed::<E>(&mut rng);
     let rel = stmt.build();
     let (c1, c2) = (
-        <E as Pairing>::ScalarField::rand(&mut rng),
-        <E as Pairing>::ScalarField::rand(&mut rng),
+        <E as Pairing>::Scalar::uniform(&mut rng),
+        <E as Pairing>::Scalar::uniform(&mut rng),
     );
     let (a, z1, z2) = rewind(&rel, &witness, 0xE7_0004, c1, c2);
     let extracted = extract(&rel, &a, (&c1, &z1), (&c2, &z2)).unwrap();
@@ -409,10 +379,10 @@ fn extractor_recovers_one_value_for_the_shared_variable() {
 #[test]
 fn shared_variable_binds_one_value() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xE7_0005);
     let v = vars::<E>(1);
-    let (x, x_other) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+    let (x, x_other) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
     let (p1, p2) = (rand_g1::<E>(&mut rng), rand_g1::<E>(&mut rng));
     let stmt = Statement::<E> {
         num_scalars: 1,
@@ -431,7 +401,7 @@ fn shared_variable_binds_one_value() {
             Err(Error::WitnessDoesNotSatisfyRelation)
         );
         let (a, st) = commit(&rel, &mut rng).unwrap();
-        let c = Fr::rand(&mut rng);
+        let c = Fr::uniform(&mut rng);
         let z = respond(st, &[w], &c).unwrap();
         assert!(!verify(&rel, &a, &c, &z));
     }
@@ -440,11 +410,11 @@ fn shared_variable_binds_one_value() {
 #[test]
 fn extractor_rejects_unusable_transcript_pairs() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xE7_0006);
     let Fixture { stmt, witness } = mixed::<E>(&mut rng);
     let rel = stmt.build();
-    let (c1, c2) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+    let (c1, c2) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
     let (a, z1, z2) = rewind(&rel, &witness, 0xE7_0007, c1, c2);
     assert!(extract(&rel, &a, (&c1, &z1), (&c2, &z2)).is_some());
 
@@ -453,19 +423,16 @@ fn extractor_rejects_unusable_transcript_pairs() {
 
     // a transcript that does not verify: tampered response ...
     let mut bad = z2.clone();
-    bad[1] += Fr::one();
+    bad[1] += Fr::ONE;
     assert_eq!(extract(&rel, &a, (&c1, &z1), (&c2, &bad)), None);
     assert_eq!(extract(&rel, &a, (&c2, &bad), (&c1, &z1)), None);
     // ... wrong challenge ...
-    assert_eq!(
-        extract(&rel, &a, (&c1, &z1), (&(c2 + Fr::one()), &z2)),
-        None
-    );
+    assert_eq!(extract(&rel, &a, (&c1, &z1), (&(c2 + Fr::ONE), &z2)), None);
     // ... wrong number of responses (no panic) ...
     assert_eq!(extract(&rel, &a, (&c1, &z1), (&c2, &z2[..2])), None);
     assert_eq!(extract(&rel, &a, (&c1, &[]), (&c2, &z2)), None);
     let mut long = z2.clone();
-    long.push(Fr::one());
+    long.push(Fr::ONE);
     assert_eq!(extract(&rel, &a, (&c1, &z1), (&c2, &long)), None);
     // ... or transcripts for a different commitment
     let (other_a, other_st) = commit(&rel, &mut rng).unwrap();
@@ -485,26 +452,21 @@ fn extractor_rejects_unusable_transcript_pairs() {
 #[test]
 fn interactive_verifier_rejects_malformed_transcripts_without_panicking() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0x1A_0001);
     let Fixture { stmt, witness } = mixed::<E>(&mut rng);
     let rel = stmt.build();
     let (a, st) = commit(&rel, &mut rng).unwrap();
-    let c = Fr::rand(&mut rng);
+    let c = Fr::uniform(&mut rng);
     let z = respond(st, &witness, &c).unwrap();
     assert!(verify(&rel, &a, &c, &z));
 
     assert!(!verify(&rel, &a, &c, &[]));
     assert!(!verify(&rel, &a, &c, &z[..2]));
-    assert!(!verify(
-        &rel,
-        &a,
-        &c,
-        &[z.clone(), vec![Fr::one()]].concat()
-    ));
+    assert!(!verify(&rel, &a, &c, &[z.clone(), vec![Fr::ONE]].concat()));
     for i in 0..z.len() {
         let mut bad = z.clone();
-        bad[i] += Fr::one();
+        bad[i] += Fr::ONE;
         assert!(!verify(&rel, &a, &c, &bad), "response {i}");
     }
     // every component of the commitment matters
@@ -515,18 +477,18 @@ fn interactive_verifier_rejects_malformed_transcripts_without_panicking() {
     }
     for i in 0..a.g2.len() {
         let mut bad = a.clone();
-        bad.g2[i] += <E as Pairing>::G2::generator();
+        bad.g2[i] += <<E as Pairing>::G2 as Group>::generator();
         assert!(!verify(&rel, &bad, &c, &z));
     }
     for i in 0..a.gt.len() {
         let mut bad = a.clone();
-        bad.gt[i] += PairingOutput::<E>::generator();
+        bad.gt[i] += <<E as Pairing>::Gt as Group>::generator();
         assert!(!verify(&rel, &bad, &c, &z));
     }
     // a wrong witness does not convince the verifier
     let (a, st) = commit(&rel, &mut rng).unwrap();
     let mut wrong = witness.clone();
-    wrong[USK] += Fr::one();
+    wrong[USK] += Fr::ONE;
     let z = respond(st, &wrong, &c).unwrap();
     assert!(!verify(&rel, &a, &c, &z));
 }
@@ -536,18 +498,18 @@ fn interactive_verifier_rejects_malformed_transcripts_without_panicking() {
 // ---------------------------------------------------------------------------------------------
 
 /// `Σ coeff · e(P, Q)` over the image terms, with explicit pairings and `G_T` exponentiations.
-fn naive_image<E: Pairing>(eq: &GtEquation<E>) -> PairingOutput<E> {
+fn naive_image<E: Pairing>(eq: &GtEquation<E>) -> E::Gt {
     eq.image
         .iter()
-        .map(|(p, q, coeff)| E::pairing(*p, *q) * coeff)
+        .map(|(p, q, coeff)| E::pairing(p, q) * coeff)
         .sum()
 }
 
 /// `Σ coeff · x[var] · e(P, Q)` over the terms, the same way.
-fn naive_gt_eval<E: Pairing>(eq: &GtEquation<E>, x: &[E::ScalarField]) -> PairingOutput<E> {
+fn naive_gt_eval<E: Pairing>(eq: &GtEquation<E>, x: &[E::Scalar]) -> E::Gt {
     eq.terms
         .iter()
-        .map(|(var, p, q, coeff)| E::pairing(*p, *q) * (*coeff * x[var.index()]))
+        .map(|(var, p, q, coeff)| E::pairing(p, q) * (*coeff * x[var.index()]))
         .sum()
 }
 
@@ -557,9 +519,9 @@ fn lazy_equals_naive<E: Pairing>(seed: u64) {
     let rel = stmt.build();
     assert_eq!(rel.gt_equations().len(), 2);
 
-    let random: Vec<E::ScalarField> = (0..3).map(|_| E::ScalarField::rand(&mut rng)).collect();
-    let zeros = vec![E::ScalarField::zero(); 3];
-    let c = E::ScalarField::rand(&mut rng);
+    let random: Vec<E::Scalar> = (0..3).map(|_| E::Scalar::uniform(&mut rng)).collect();
+    let zeros = vec![E::Scalar::ZERO; 3];
+    let c = E::Scalar::uniform(&mut rng);
     for x in [&witness, &random, &zeros] {
         let image = rel.evaluate(x).unwrap();
         let recomputed = rel.recompute_commitment(&c, x).unwrap();
@@ -605,18 +567,13 @@ fn lazy_gt_evaluation_equals_naive_bls12_381() {
     lazy_equals_naive::<Bls12_381>(0x6F_0001);
 }
 
-#[test]
-fn lazy_gt_evaluation_equals_naive_bn254() {
-    lazy_equals_naive::<Bn254>(0x6F_0002);
-}
-
 /// The same `G_T` statement once in lazy pairing-product form and once as a plain
-/// `GroupRelation` over `PairingOutput` with explicitly computed bases: identical masks give
+/// `GroupRelation` over `G_T` with explicitly computed bases: identical masks give
 /// identical commitments, and responses are interchangeable.
 #[test]
 fn lazy_gt_relation_agrees_with_explicit_gt_group_relation() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0x6F_0003);
     let Fixture { stmt, witness } = gt_only::<E>(&mut rng);
     let lazy = stmt.build();
@@ -625,12 +582,12 @@ fn lazy_gt_relation_agrees_with_explicit_gt_group_relation() {
     // the possession clause has one term, (usk, σ_1, Ỹ_1, 1)
     assert_eq!(eq.terms.len(), 1);
     let (_, p, q, coeff) = eq.terms[0];
-    let mut explicit = GroupRelation::<PairingOutput<E>>::new();
+    let mut explicit = GroupRelation::<<E as Pairing>::Gt>::new();
     let x = explicit.alloc_scalar();
     explicit
         .add_equation(LinearEquation::dlog(
             x,
-            E::pairing(p, q) * coeff,
+            E::pairing(&p, &q) * coeff,
             naive_image::<E>(eq),
         ))
         .unwrap();
@@ -640,7 +597,7 @@ fn lazy_gt_relation_agrees_with_explicit_gt_group_relation() {
     let (a_explicit, st_explicit) = commit(&explicit, &mut StdRng::seed_from_u64(99)).unwrap();
     assert_eq!(a_lazy.gt, a_explicit);
 
-    let c = Fr::rand(&mut rng);
+    let c = Fr::uniform(&mut rng);
     let z_lazy = respond(st_lazy, &witness, &c).unwrap();
     let z_explicit = respond(st_explicit, &witness, &c).unwrap();
     assert_eq!(z_lazy, z_explicit);
@@ -655,7 +612,7 @@ fn lazy_gt_relation_agrees_with_explicit_gt_group_relation() {
 #[test]
 fn fs_rejects_wrong_context_and_any_tampering() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0001);
     for (name, Fixture { stmt, witness }) in all_fixtures::<E>(&mut rng) {
         let rel = stmt.build();
@@ -669,20 +626,20 @@ fn fs_rejects_wrong_context_and_any_tampering() {
 
         // challenge
         let mut bad = proof.clone();
-        bad.challenge += Fr::one();
+        bad.challenge += Fr::ONE;
         assert!(!fiat_shamir::verify(&rel, b"ctx-a", &bad), "{name}");
-        bad.challenge = Fr::zero();
+        bad.challenge = Fr::ZERO;
         assert!(!fiat_shamir::verify(&rel, b"ctx-a", &bad), "{name}");
 
         // every single response
         for i in 0..proof.responses.len() {
             let mut bad = proof.clone();
-            bad.responses[i] += Fr::one();
+            bad.responses[i] += Fr::ONE;
             assert!(
                 !fiat_shamir::verify(&rel, b"ctx-a", &bad),
                 "{name}: response {i}"
             );
-            bad.responses[i] = Fr::zero();
+            bad.responses[i] = Fr::ZERO;
             assert!(
                 !fiat_shamir::verify(&rel, b"ctx-a", &bad),
                 "{name}: response {i}"
@@ -713,7 +670,7 @@ fn fs_rejects_wrong_context_and_any_tampering() {
 #[test]
 fn fs_wrong_number_of_responses_is_rejected_without_panicking() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0002);
     let Fixture { stmt, witness } = mixed::<E>(&mut rng);
     let rel = stmt.build();
@@ -721,14 +678,14 @@ fn fs_wrong_number_of_responses_is_rejected_without_panicking() {
 
     for len in [0usize, 1, 2, 4, 64] {
         let mut bad = proof.clone();
-        bad.responses.resize(len, Fr::one());
+        bad.responses.resize(len, Fr::ONE);
         assert!(!fiat_shamir::verify(&rel, b"ctx", &bad), "{len} responses");
     }
     // ... also against the empty relation, and an empty proof against a real one
     let empty = PairingRelation::<E>::new();
     assert!(!fiat_shamir::verify(&empty, b"ctx", &proof));
     let nothing = FSProof {
-        challenge: Fr::zero(),
+        challenge: Fr::ZERO,
         responses: vec![],
     };
     assert!(!fiat_shamir::verify(&rel, b"ctx", &nothing));
@@ -737,14 +694,14 @@ fn fs_wrong_number_of_responses_is_rejected_without_panicking() {
 #[test]
 fn fs_prover_refuses_a_non_satisfying_witness() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0003);
     for (name, Fixture { stmt, witness }) in all_fixtures::<E>(&mut rng) {
         let rel = stmt.build();
         let refused = Err(Error::WitnessDoesNotSatisfyRelation);
         for i in 0..witness.len() {
             let mut wrong = witness.clone();
-            wrong[i] += Fr::one();
+            wrong[i] += Fr::ONE;
             assert_eq!(
                 fiat_shamir::prove(&rel, &wrong, b"ctx", &mut rng),
                 refused,
@@ -757,7 +714,7 @@ fn fs_prover_refuses_a_non_satisfying_witness() {
             refused,
             "{name}"
         );
-        let long = [witness.clone(), vec![Fr::one()]].concat();
+        let long = [witness.clone(), vec![Fr::ONE]].concat();
         assert_eq!(
             fiat_shamir::prove(&rel, &long, b"ctx", &mut rng),
             refused,
@@ -793,9 +750,7 @@ fn single_element_mutations<E: Pairing>(stmt: &Statement<E>) -> Vec<(String, Sta
             push(format!("g2[{i}].image[{k}]"), &|s| s.g2[i].image[k].0 += d2);
         }
     }
-    let half = E::ScalarField::from(2u64)
-        .inverse()
-        .expect("2 is invertible");
+    let half = E::Scalar::from(2u64).invert().expect("2 is invertible");
     for i in 0..stmt.gt.len() {
         for j in 0..stmt.gt[i].terms.len() {
             push(format!("gt[{i}].term[{j}].P"), &|s| {
@@ -915,11 +870,11 @@ fn weak_verify<R: LinearRelation>(rel: &R, ctx: &[u8], proof: &FSProof<R::Scalar
 #[test]
 fn weak_fiat_shamir_attack_is_mounted_and_fails() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0005);
 
     let v = vars::<E>(1);
-    let usk_a = Fr::rand(&mut rng);
+    let usk_a = Fr::uniform(&mut rng);
     let h = rand_g1::<E>(&mut rng); // htag(H_0(id))
     let possession = ps_possession_clause::<E>(v[0], usk_a, &mut rng);
     let statement_with_tag = |tag: <E as Pairing>::G1| {
@@ -934,13 +889,13 @@ fn weak_fiat_shamir_attack_is_mounted_and_fails() {
     let honest_tag = h * usk_a;
 
     // The adversary's commitment: possession clause with mask q, tag clause with mask r' ≠ q.
-    let (q, r_prime) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+    let (q, r_prime) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
     let mut commitment = statement_with_tag(honest_tag).evaluate(&[q]).unwrap();
     commitment.g1[0] = h * r_prime;
     let forge_tag = |c: Fr| {
         let z = q + c * usk_a;
         // z·H − c·T = r'·H  ⇔  T = ((z − r')/c)·H ;  c ≠ 0 except with negligible probability
-        let tag = h * ((z - r_prime) * c.inverse().expect("challenge is non-zero"));
+        let tag = h * ((z - r_prime) * c.invert().expect("challenge is non-zero"));
         (tag, z)
     };
 
@@ -996,9 +951,9 @@ fn z_vec<F: Field>(z: F) -> Vec<F> {
 #[test]
 fn weak_fiat_shamir_attack_on_a_base_fails() {
     type G = <Bls12_381 as Pairing>::G1;
-    type Fr = <Bls12_381 as Pairing>::ScalarField;
+    type Fr = <Bls12_381 as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0006);
-    let target = G::rand(&mut rng);
+    let target = G::uniform(&mut rng);
     let relation_with_base = |base: G| {
         let mut rel = GroupRelation::<G>::new();
         let x = rel.alloc_scalar();
@@ -1008,8 +963,8 @@ fn weak_fiat_shamir_attack_on_a_base_fails() {
     };
     // Adversary knows no discrete logarithm of `target`. It fixes A and z, and solves
     // z·B − c·T = A for the base: B = (A + c·T)/z.
-    let (a, z) = (G::rand(&mut rng), Fr::rand(&mut rng));
-    let forge_base = |c: Fr| (a + target * c) * z.inverse().expect("z is non-zero");
+    let (a, z) = (G::uniform(&mut rng), Fr::uniform(&mut rng));
+    let forge_base = |c: Fr| (a + target * c) * z.invert().expect("z is non-zero");
 
     let c_weak = weak_challenge(&relation_with_base(G::generator()), b"ctx", &vec![a]);
     let rel = relation_with_base(forge_base(c_weak));
@@ -1046,7 +1001,7 @@ fn weak_fiat_shamir_attack_on_a_base_fails() {
 #[test]
 fn fs_proofs_survive_the_wire_and_reject_malformed_bytes() {
     type E = Bls12_381;
-    type Fr = <E as Pairing>::ScalarField;
+    type Fr = <E as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xF5_0007);
     let Fixture { stmt, witness } = mixed::<E>(&mut rng);
     let rel = stmt.build();
@@ -1114,14 +1069,18 @@ fn fs_proofs_survive_the_wire_and_reject_malformed_bytes() {
 #[test]
 fn designated_verifier_statement_is_rebuilt_from_the_key() {
     type G = <Bls12_381 as Pairing>::G1;
-    type Fr = <Bls12_381 as Pairing>::ScalarField;
+    type Fr = <Bls12_381 as Pairing>::Scalar;
     let mut rng = StdRng::seed_from_u64(0xD7_0001);
 
-    let (x, y1, y2) = (Fr::rand(&mut rng), Fr::rand(&mut rng), Fr::rand(&mut rng));
-    let (usk, phi) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
-    let h = G::rand(&mut rng); // htag(s)
+    let (x, y1, y2) = (
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+        Fr::uniform(&mut rng),
+    );
+    let (usk, phi) = (Fr::uniform(&mut rng), Fr::uniform(&mut rng));
+    let h = G::uniform(&mut rng); // htag(s)
     let tag = h * usk;
-    let u = G::rand(&mut rng);
+    let u = G::uniform(&mut rng);
     let v = u * (x + y1 * usk + y2 * phi); // a MAC on (usk, φ), already re-randomized
 
     let relation = |u: G, target: G| {
@@ -1133,7 +1092,7 @@ fn designated_verifier_statement_is_rebuilt_from_the_key() {
         rel
     };
     let verifier_target =
-        |u: G, v: G| (v - u * (x + y2 * phi)) * y1.inverse().expect("y_1 is non-zero by KeyGen");
+        |u: G, v: G| (v - u * (x + y2 * phi)) * y1.invert().expect("y_1 is non-zero by KeyGen");
 
     // prover: no key material
     let prover_rel = relation(u, u * usk);
@@ -1145,7 +1104,7 @@ fn designated_verifier_statement_is_rebuilt_from_the_key() {
     assert!(fiat_shamir::verify(&verifier_rel, b"ctx", &proof));
 
     // a MAC on a different key, or a mauled V', changes the verifier's target: rejected
-    let v_other = u * (x + y1 * (usk + Fr::one()) + y2 * phi);
+    let v_other = u * (x + y1 * (usk + Fr::ONE) + y2 * phi);
     assert!(!fiat_shamir::verify(
         &relation(u, verifier_target(u, v_other)),
         b"ctx",

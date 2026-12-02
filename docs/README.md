@@ -15,11 +15,14 @@ backend and, in a section of their own, its lattice backend (feature `lattice`).
   type-state hardening (`HelperKey`, `PendingAttestation`, `EvaluatedRequest`), the binding to a
   deployment, the issuance record, the contexts, the tags and bases, what was removed with the
   earlier construction and why, the limitations; then the lattice backend: its objects, its
-  relations and parameter sets, and what it does not meet of the paper.
+  relations and parameter sets, and its limitations, and the same for the UOV backend.
 - [Encodings and interoperability](./encodings.md): the compact fixed format of the messages, the
   canonical encodings, the oracles and proof contexts byte by byte, the JSON forms (`serde`), IETF
   BBS (`pcreds::pairing::ietf`), and the normative bytes and oracles of the lattice
   backend.
+- [Constant-time behaviour](./constant-time.md): where secrets drive arithmetic, and a
+  statistical timing screening of it (`benches/dudect.rs`) before and after the move from
+  arkworks to `bls12_381_plus`.
 - [Testing and benchmarks](./testing-and-benchmarks.md): what the suites cover, how to run them,
   the checks a change has to pass, what each benchmark function measures, reproducibility, and
   the measured sizes and timings of the lattice instantiation.
