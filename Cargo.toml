@@ -103,10 +103,11 @@ shake         = "0.1"
 # and the outputs are those of 0.1.0.
 uov           = { package = "quadric-uov", version = "=0.1.1", optional = true, default-features = false }
 voleith       = { version = "=0.1.0", optional = true, default-features = false }
-# Optional (features `uov` and `lattice`): equality without an early exit (`ConstantTimeEq`) for
-# the secrets of the UOV and lattice instantiations. Already in Cargo.lock through bls12_381_plus
-# (same version, no new crate).
-subtle        = { version = "2.6", optional = true, default-features = false }
+# Constant-time selection and equality: the table lookups of the fixed-window scalar
+# multiplication (`curve::PrimeGroup::mul_ct`), and equality without an early exit
+# (`ConstantTimeEq`) for the secrets of the UOV and lattice instantiations. Already in Cargo.lock
+# through bls12_381_plus (same version, no new crate).
+subtle        = { version = "2.6", default-features = false }
 # Optional (features `lattice` and `uov`, whose code alone uses it): Arm's DIT around the
 # computations on secrets (with the feature `constant-time`), the hooks of the constant-time check
 # under Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use
@@ -246,12 +247,12 @@ jali        = ["dep:jali"]
 # transform, classical random-oracle model) instead of plain Fiat–Shamir, so that an extractor
 # holding a trapdoor of a key that the random oracle outputs recovers the witness from a single
 # proof, without rewinding. The pairing instantiation keeps plain Fiat–Shamir.
-lattice     = ["jali", "jali/serde", "dep:ntru-trapdoor", "dep:subtle", "dep:side-channel-toolkit"]
+lattice     = ["jali", "jali/serde", "dep:ntru-trapdoor", "dep:side-channel-toolkit"]
 # On by default: the post-quantum instantiation from multivariate signatures and hashes, the backend
 # `pcreds::uov::UovBackend` with the credential base Σ-UOV (UOV uov-Ip signing a hash commitment
 # to `usk`), the tag `kiprf::TagHash` (SHAKE256) and VOLE-in-the-head proofs of the four relations
 # (`voleith`), in the variants `uov::Small` (FAEST-128s parameters) and `uov::Fast` (FAEST-128f).
-uov         = ["dep:uov", "dep:voleith", "dep:subtle", "dep:side-channel-toolkit"]
+uov         = ["dep:uov", "dep:voleith", "dep:side-channel-toolkit"]
 # The lattice instantiation with plain Fiat–Shamir proofs instead of the straight-line extractable
 # ones, extracted by rewinding only. The proofs are 5.6 to 7.1 times shorter (`lattice::sets`).
 # The mode changes the lattice proofs, their bounds and the digest of the lattice `pp`, so every

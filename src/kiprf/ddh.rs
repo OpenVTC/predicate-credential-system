@@ -138,7 +138,7 @@ impl<G: PrimeGroup, H: HashToGroup<G>> KIPRF for DDH<G, H> {
             return None;
         }
         let p = self.htag(input);
-        Some(p * *key)
+        Some(p.mul_ct(key))
     }
 }
 

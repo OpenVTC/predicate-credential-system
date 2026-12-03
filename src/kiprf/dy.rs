@@ -357,7 +357,7 @@ impl<G: PrimeGroup, H> KIPRF for DY<G, H> {
         // 1. if K + x = 0 return ⊥
         let exponent: G::Scalar = Option::from((*key + *input).invert())?;
         // 2. return g_1^{1/(K+x)}
-        Some(self.g * exponent)
+        Some(self.g.mul_ct(&exponent))
     }
 }
 

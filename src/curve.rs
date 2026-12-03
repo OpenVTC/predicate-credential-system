@@ -17,7 +17,11 @@
 //!
 //! `bls12_381_plus` states that "all operations are constant time unless explicitly noted":
 //! scalar multiplication is double-and-add-always with constant-time selection, inversion is an
-//! addition chain, and the pairing has no branch on its inputs. A sum of products `Σ x_i · P_i`
+//! addition chain, and the pairing has no branch on its inputs. This crate multiplies by a
+//! secret scalar through [`PrimeGroup::mul_ct`] instead of `*`: a fixed window of 4 bits whose
+//! table of 16 multiples is read in full with a constant-time selection at every window, about
+//! 1.6 times faster than the library's double-and-add-always in `G_1` and `G_2`, with the same
+//! result. A sum of products `Σ x_i · P_i`
 //! of two or more terms ([`PrimeGroup::multi_scalar_mul`]) is the library's `sum_of_products`, a
 //! Straus method (from `elliptic-curve-tools` 0.4) with signed digits in windows of 5 bits that
 //! reads every entry of its tables with a constant-time selection. From 128 terms on,
@@ -189,7 +193,16 @@ pub trait PrimeGroup: group::Group<Scalar: ScalarField> + Zeroize {
 
     /// `g · x` for a uniform scalar `x` ([`ScalarField::uniform`]): a uniform element.
     fn uniform<R: RngCore + CryptoRng + ?Sized>(rng: &mut R) -> Self {
-        Self::generator() * Self::Scalar::uniform(rng)
+        Self::generator().mul_ct(&Self::Scalar::uniform(rng))
+    }
+
+    /// `self · scalar` in constant time: the running time and the memory accesses depend on
+    /// neither the scalar nor the point. For every single product with a secret scalar or point
+    /// (keys, tags, `BlindIssue`, `Unblind`, `ReRand`). The default is the group's `*`. `G_1`
+    /// and `G_2` take a fixed window of 4 bits (module docs), and without the feature
+    /// `constant-time` a variable-time wNAF, as [`Self::multi_scalar_mul`] does.
+    fn mul_ct(&self, scalar: &Self::Scalar) -> Self {
+        *self * scalar
     }
 
     /// `Σ_i scalars[i] · points[i]` in constant time: the running time and the memory accesses
@@ -311,6 +324,100 @@ impl ScalarField for Scalar {
     }
 }
 
+/// Bits per window of [`mul_fixed_window`].
+const WINDOW_BITS: u32 = 4;
+
+/// Digits of the regular recoding of [`mul_fixed_window`]: a scalar below `2^255` in 64 signed
+/// digits of 4 bits.
+const DIGITS: usize = 64;
+
+/// `point · scalar` with a fixed window of [`WINDOW_BITS`] bits, in constant time
+/// ([`PrimeGroup::mul_ct`]).
+///
+/// The scalar is recoded regularly (Joye–Tunstall): an odd `k < 2^255` is `Σ d_i 16^i` with 64
+/// digits `d_i`, each odd in `[−15, 15]`, by `d_i = (k mod 32) − 16`, `k ← ⌊k / 16⌋ | 1` (the
+/// top digit is the odd remainder in `[1, 7]`). No digit is zero, so no table entry is the
+/// identity, and every addition of the evaluation has a point of order `p` on both sides for a
+/// point of order `p`: the identity, a value of the secret digits, never enters the arithmetic,
+/// whose timing on some processors depends on such operands when Arm's DIT is not set
+/// (`benches/dudect.rs` flagged a table with the identity as its digit 0). An even scalar `k`
+/// is computed as `−((p − k) · P)`, `p − k` being odd, and `0` as `1 · P` replaced by the
+/// identity at the end, both by constant-time selection.
+///
+/// The table holds the odd multiples `P, 3P, …, 15P`. From the top digit down, the accumulator
+/// is doubled four times and `±T[(|d| − 1) / 2]` added: every entry is read at every digit
+/// through `conditional_assign` with a `ct_eq` of the index, and the sign is a conditional
+/// negation. The additions are `bls12_381_plus`'s complete formulas. The sequence of operations
+/// and of memory accesses is the same for every scalar and point. The scalar, its digits, the
+/// selected entries and the table (multiples of a point that may be secret) are wiped with the
+/// feature `zeroize`.
+fn mul_fixed_window<G>(point: &G, scalar: &Scalar) -> G
+where
+    G: group::Group<Scalar = Scalar> + subtle::ConditionallySelectable + Zeroize,
+{
+    use ff::{Field as _, PrimeField as _};
+    use subtle::{ConditionallySelectable as _, ConstantTimeEq as _};
+
+    const ENTRIES: usize = 1 << (WINDOW_BITS - 1);
+
+    // An odd scalar: k, or p − k for an even k, or 1 for k = 0.
+    let is_even = !scalar.is_odd();
+    let mut odd = Secret::new(Scalar::conditional_select(scalar, &-*scalar, is_even));
+    let is_zero = odd.is_zero();
+    *odd = Scalar::conditional_select(&odd, &Scalar::ONE, is_zero);
+
+    // Its 64 signed odd digits.
+    let bytes = Secret::new(odd.to_le_bytes());
+    let mut limbs = Secret::new([0u64; 4]);
+    for (limb, chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *limb = u64::from_le_bytes(*chunk);
+    }
+    let mut digits = Secret::new([0i8; DIGITS]);
+    for digit in digits.iter_mut().take(DIGITS - 1) {
+        // d = (k mod 32) − 16, in [−15, 15] and odd as k is odd
+        *digit = (limbs[0] & 0x1f) as i8 - 16;
+        // k ← (k − d) / 16 = ⌊k / 16⌋ | 1: k − d is k with its low 5 bits set to 10000
+        for i in 0..3 {
+            limbs[i] = (limbs[i] >> WINDOW_BITS) | (limbs[i + 1] << (64 - WINDOW_BITS));
+        }
+        limbs[3] >>= WINDOW_BITS;
+        limbs[0] |= 1;
+    }
+    // the remainder: k < 2^255 leaves ⌊k / 16^63⌋ | 1 ≤ 7
+    digits[DIGITS - 1] = limbs[0] as i8;
+
+    // P, 3P, …, 15P
+    let double = Secret::new(point.double());
+    let mut table = Secret::new([*point; ENTRIES]);
+    for i in 1..ENTRIES {
+        table[i] = table[i - 1] + *double;
+    }
+
+    let mut entry = Secret::new(G::identity());
+    let select = |digit: i8, entry: &mut G| {
+        let negative = digit >> 7; // all ones for a negative digit
+        let magnitude = ((digit ^ negative) - negative) as u8;
+        let index = (magnitude - 1) >> 1;
+        for (j, candidate) in table.iter().enumerate() {
+            entry.conditional_assign(candidate, (j as u8).ct_eq(&index));
+        }
+        let negated = -*entry;
+        entry.conditional_assign(&negated, subtle::Choice::from((negative & 1) as u8));
+    };
+    select(digits[DIGITS - 1], &mut entry);
+    let mut acc = *entry;
+    for &digit in digits.iter().rev().skip(1) {
+        for _ in 0..WINDOW_BITS {
+            acc = acc.double();
+        }
+        select(digit, &mut entry);
+        acc += *entry;
+    }
+    let negated = -acc;
+    acc.conditional_assign(&negated, is_even);
+    G::conditional_select(&acc, &G::identity(), is_zero)
+}
+
 /// The most terms that one call of `bls12_381_plus`'s `sum_of_products` gets. Below 128 terms it
 /// is a constant-time Straus method, from 128 on a Pippenger method that branches on the digits
 /// of the scalars, so [`PrimeGroup::multi_scalar_mul`] cuts longer sums into pieces of this size.
@@ -319,6 +426,13 @@ const CT_MSM_TERMS: usize = 64;
 impl PrimeGroup for G1Projective {
     const ENCODED_LEN: usize = 48;
     const SUITE_ID: &'static str = SIGMA_BLS12381;
+
+    fn mul_ct(&self, scalar: &Scalar) -> Self {
+        if !cfg!(feature = "constant-time") {
+            return group::Wnaf::new().scalar(scalar).base(*self);
+        }
+        mul_fixed_window(self, scalar)
+    }
 
     fn multi_scalar_mul(points: &[Self], scalars: &[Scalar]) -> Self {
         debug_assert_eq!(points.len(), scalars.len());
@@ -364,6 +478,13 @@ impl PrimeGroup for G1Projective {
 impl PrimeGroup for G2Projective {
     const ENCODED_LEN: usize = 96;
     const SUITE_ID: &'static str = suite_ids::GROUP_G2;
+
+    fn mul_ct(&self, scalar: &Scalar) -> Self {
+        if !cfg!(feature = "constant-time") {
+            return group::Wnaf::new().scalar(scalar).base(*self);
+        }
+        mul_fixed_window(self, scalar)
+    }
 
     fn multi_scalar_mul(points: &[Self], scalars: &[Scalar]) -> Self {
         debug_assert_eq!(points.len(), scalars.len());
@@ -674,6 +795,39 @@ mod tests {
     /// pieces of 64 terms of the constant-time one and around the 128 terms from which
     /// `sum_of_products` would switch to Pippenger, with the identity, `0` and `±1` among the
     /// inputs. `G_T` takes the default methods.
+    /// [`PrimeGroup::mul_ct`] (the fixed window of 4 bits in `G_1` and `G_2`, the default `*` in
+    /// `G_T`) is the group's `*`: at the edges of the windows (0, 1, −1, every one-digit scalar,
+    /// 2^254 and 2^254 − 1, a scalar of all-ones nibbles below p), at the identity and at
+    /// uniform points and scalars.
+    #[test]
+    fn constant_time_multiplication_is_the_groups_multiplication() {
+        fn check<G: PrimeGroup>(rng: &mut StdRng) {
+            let two_254 = (0..254).fold(G::Scalar::ONE, |acc, _| acc.double());
+            let mut scalars = vec![
+                G::Scalar::ZERO,
+                G::Scalar::ONE,
+                -G::Scalar::ONE,
+                two_254,
+                two_254 - G::Scalar::ONE,
+                // 0x0fff…ff (63 nibbles of 15 under a zero nibble): every window's last entry
+                (0..252).fold(G::Scalar::ZERO, |acc, _| acc.double() + G::Scalar::ONE),
+            ];
+            scalars.extend((2..16u64).map(G::Scalar::from));
+            scalars.extend((0..16).map(|_| G::Scalar::uniform(rng)));
+            let mut points = vec![G::identity(), G::generator()];
+            points.extend((0..4).map(|_| G::uniform(rng)));
+            for point in &points {
+                for scalar in &scalars {
+                    assert_eq!(point.mul_ct(scalar), *point * scalar);
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(9);
+        check::<G1Projective>(&mut rng);
+        check::<G2Projective>(&mut rng);
+        check::<Gt>(&mut rng);
+    }
+
     #[test]
     fn multi_scalar_multiplication_is_the_sum_of_the_products() {
         fn check<G: PrimeGroup>(lengths: &[usize], rng: &mut StdRng) {

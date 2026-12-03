@@ -190,6 +190,42 @@ additions), or the processor's history effect described under the method (the fi
 repeats its values). A screening with two fixed classes would tell them apart. Not resolved, and
 the pairing-based code does not set DIT.
 
+## The fixed-window multiplication `PrimeGroup::mul_ct`
+
+After 0.2.0 the crate multiplies by a secret scalar through `PrimeGroup::mul_ct` (module
+`curve`), not `bls12_381_plus`'s `*`, whose double-and-add-always costs 255 doublings and 255
+additions. `mul_ct` recodes the scalar regularly (Joye–Tunstall) into 64 signed odd digits in
+`[−15, 15]`, reads every entry of a table of the odd multiples `P, 3P, …, 15P` with a
+constant-time selection at every digit, and negates the entry with a constant-time selection.
+The result is the group's `*`, at the edges of the windows too (unit test
+`constant_time_multiplication_is_the_groups_multiplication`), so no output of the crate changes.
+
+A first version used unsigned digits in `[0, 15]` with the identity as the table entry of the
+digit 0. `benches/dudect.rs` flagged it in `G_1` without DIT, in every run (2026-12-02, Apple M5
+Max, rustc 1.100.0, `DUDECT_SCALE=2`, load average 6 to 17):
+
+| target (no DIT) | run 1 | run 2 | run 3 | with DIT |
+|---|---:|---:|---:|---:|
+| `G_1` `*` (double-and-add-always) | 1.4 | 1.5 | – | 1.7 |
+| `G_1` fixed window, identity at digit 0 | 7.4 | 6.1 | 7.2 | 1.2 |
+| `G_2` fixed window, identity at digit 0 | 2.3 | 1.5 | 1.3 | 1.6 |
+| `G_1` fixed window, signed odd digits (`mul_ct`) | 0.8 | – | – | – |
+| `G_2` fixed window, signed odd digits (`mul_ct`) | 2.7 | – | – | – |
+
+(max |t|; above 4.5 is a leak.) The fixed class's sparse scalar has almost every digit 0, so the
+first version added the identity, whose `X` and `Z` coordinates are zero, in almost every window:
+the time of that arithmetic depends on such operands on this processor when DIT is not set. With
+signed odd digits no digit is 0, the identity never enters an addition, and the flag is gone.
+This supports the first of the two explanations given above for the intermittent flags of the
+multi-scalar multiplication, which selects the identity for a zero digit too and still flags
+intermittently without DIT (|t| up to 17 in the same session, on `main` as well). A
+multi-scalar multiplication on the same regular recoding, or DIT set around the pairing-based
+code with secrets, would remove it; neither is done yet.
+
+`mul_ct` is about 1.7 times faster than `*` (`G_1` 105 µs against 178 µs, `G_2` 266 µs against
+469 µs in the screening above). Without the feature `constant-time` it is a variable-time wNAF,
+as the multi-scalar multiplication is.
+
 ## The features `constant-time` and `zeroize`
 
 `zeroize` and `constant-time` are both on by default in the PCS (README, "Constant time"). The
