@@ -17,28 +17,30 @@
 //!
 //! `bls12_381_plus` states that "all operations are constant time unless explicitly noted":
 //! scalar multiplication is double-and-add-always with constant-time selection, inversion is an
-//! addition chain, and the pairing has no branch on its inputs. This crate multiplies by a
-//! secret scalar through [`PrimeGroup::mul_ct`] instead of `*`: a fixed window of 4 bits whose
-//! table of 16 multiples is read in full with a constant-time selection at every window, about
-//! 1.6 times faster than the library's double-and-add-always in `G_1` and `G_2`, with the same
-//! result. A sum of products `Σ x_i · P_i`
-//! of two or more terms ([`PrimeGroup::multi_scalar_mul`]) is the library's `sum_of_products`, a
-//! Straus method (from `elliptic-curve-tools` 0.4) with signed digits in windows of 5 bits that
-//! reads every entry of its tables with a constant-time selection. From 128 terms on,
-//! `sum_of_products` switches to a Pippenger method that branches on the digits of the scalars,
-//! so this crate hands it at most 64 terms at a time. `benches/dudect.rs` screens multiplication
-//! and the multi-scalar multiplication in `G_1` and `G_2`, inversion and a pairing with a secret
-//! `G_1` input, and finds no dependence of the running time on the secret, except intermittent
-//! flags of the sum of four terms in `G_1` on an Apple M4 when Arm's DIT is not set
-//! (`docs/constant-time.md`, screened again on 2026-12-02). Everything in this
-//! module is constant time in secret scalars and points except decoding, whose inputs are public,
-//! [`Gt`]'s subgroup check, which runs on public input only, and
+//! addition chain, and the pairing has no branch on its inputs. This crate does not use the
+//! library's scalar multiplications on secrets. A product or a sum of products with a secret
+//! scalar or point ([`PrimeGroup::mul_ct`], [`PrimeGroup::multi_scalar_mul`]) is this crate's
+//! Straus method on the regular (Joye–Tunstall) recoding of the scalars, in windows of 5 bits
+//! (`regular_straus`): every digit is odd, never zero, so the identity, whose coordinates are
+//! zero, never enters an addition. The library's own `sum_of_products`, a Straus method whose zero
+//! digits select the identity, ran measurably faster on sparse scalars than on dense ones on
+//! Apple silicon without DIT (`benches/dudect.rs`, two fixed classes, |t| up to 30), and its
+//! double-and-add-always costs 255 additions; the regular Straus method is 1.7 times faster than
+//! the latter and slightly faster than the former. With the feature `constant-time` (on by
+//! default), these multiplications and the pairing run with Arm's DIT set (side-channel-toolkit),
+//! which makes the time of the arithmetic instructions independent of their operands and, on
+//! Apple's M3 in the measurements of the GoFetch authors, turns off the data memory-dependent
+//! prefetcher, which constant-time code cannot defend against by itself. `benches/dudect.rs`
+//! screens the multiplications in `G_1` and `G_2`, the multi-scalar multiplication with sparse,
+//! dense and random scalars, inversion and a pairing with a secret `G_1` input, and finds no
+//! dependence of the running time on the secret (`docs/constant-time.md`, 2026-12-02).
+//! Everything in this module is constant time in secret scalars and points except decoding,
+//! whose inputs are public, [`Gt`]'s subgroup check, which runs on public input only, and
 //! [`PrimeGroup::multi_scalar_mul_vartime`], which is for public scalars only.
 //!
-//! With the feature `constant-time` (on by default), the multi-scalar multiplication wipes the
-//! signed digits it derives from the scalars, and clears its tables of multiples of the points,
-//! before it returns (`elliptic-curve-tools` 0.4.0, which `bls12_381_plus` 0.10.1 takes). Without
-//! the feature, [`PrimeGroup::multi_scalar_mul`] is [`PrimeGroup::multi_scalar_mul_vartime`],
+//! With the feature `zeroize`, the constant-time multiplications wipe the recoded digits of the
+//! scalars, their tables of multiples of the points and the entries they select before they
+//! return. Without the feature `constant-time`, [`PrimeGroup::multi_scalar_mul`] is [`PrimeGroup::multi_scalar_mul_vartime`],
 //! which copies the scalars into heap buffers that it does not wipe: `sum_of_products_vartime`
 //! copies the pairs of scalars and points and the signed digits of the scalars, and `group::Wnaf`
 //! (a single term) the wNAF form of the scalar. Heap memory may then keep values derived from
@@ -199,8 +201,9 @@ pub trait PrimeGroup: group::Group<Scalar: ScalarField> + Zeroize {
     /// `self · scalar` in constant time: the running time and the memory accesses depend on
     /// neither the scalar nor the point. For every single product with a secret scalar or point
     /// (keys, tags, `BlindIssue`, `Unblind`, `ReRand`). The default is the group's `*`. `G_1`
-    /// and `G_2` take a fixed window of 4 bits (module docs), and without the feature
-    /// `constant-time` a variable-time wNAF, as [`Self::multi_scalar_mul`] does.
+    /// and `G_2` take the regular Straus method of one term with Arm's DIT set (module docs),
+    /// and without the feature `constant-time` a variable-time wNAF, as
+    /// [`Self::multi_scalar_mul`] does.
     fn mul_ct(&self, scalar: &Self::Scalar) -> Self {
         *self * scalar
     }
@@ -324,104 +327,171 @@ impl ScalarField for Scalar {
     }
 }
 
-/// Bits per window of [`mul_fixed_window`].
-const WINDOW_BITS: u32 = 4;
+/// The scalar field's modulus `p` in little-endian 64-bit limbs (a unit test checks it).
+const MODULUS_LIMBS: [u64; 4] = [
+    0xffff_ffff_0000_0001,
+    0x53bd_a402_fffe_5bfe,
+    0x3339_d808_09a1_d805,
+    0x73ed_a753_299d_7d48,
+];
 
-/// Digits of the regular recoding of [`mul_fixed_window`]: a scalar below `2^255` in 64 signed
-/// digits of 4 bits.
-const DIGITS: usize = 64;
+/// Bits per window of the constant-time multiplications ([`regular_straus`]).
+const WINDOW_BITS: u32 = 5;
 
-/// `point · scalar` with a fixed window of [`WINDOW_BITS`] bits, in constant time
-/// ([`PrimeGroup::mul_ct`]).
+/// A scalar's regular recoding ([`regular_straus`]): `⌈255 / W⌉` signed odd digits of `W` bits,
+/// least significant first, and whether the point is to be negated.
+struct Recoded {
+    digits: Vec<i8>,
+    negate: subtle::Choice,
+}
+
+impl Zeroize for Recoded {
+    fn zeroize(&mut self) {
+        self.digits.zeroize();
+        self.negate = subtle::Choice::from(0);
+    }
+}
+
+/// The regular recoding (Joye–Tunstall) of `scalar` into `DIGITS = ⌈255 / W⌉` signed odd digits
+/// of `W` bits, in constant time.
 ///
-/// The scalar is recoded regularly (Joye–Tunstall): an odd `k < 2^255` is `Σ d_i 16^i` with 64
-/// digits `d_i`, each odd in `[−15, 15]`, by `d_i = (k mod 32) − 16`, `k ← ⌊k / 16⌋ | 1` (the
-/// top digit is the odd remainder in `[1, 7]`). No digit is zero, so no table entry is the
-/// identity, and every addition of the evaluation has a point of order `p` on both sides for a
-/// point of order `p`: the identity, a value of the secret digits, never enters the arithmetic,
-/// whose timing on some processors depends on such operands when Arm's DIT is not set
-/// (`benches/dudect.rs` flagged a table with the identity as its digit 0). An even scalar `k`
-/// is computed as `−((p − k) · P)`, `p − k` being odd, and `0` as `1 · P` replaced by the
-/// identity at the end, both by constant-time selection.
+/// The recoding needs an odd integer. An odd scalar `k` is taken as it is; an even one is
+/// replaced by the integer `p − k` (odd, as `p` is), for which the point is negated: `(p − k)
+/// · (−P) = k · P`. Zero becomes `p` itself, whose product is the identity, with no special case.
+/// An odd `k < 2^255` is then `Σ d_i 2^{W i}` with `d_i = (k mod 2^{W+1}) − 2^W`, odd in
+/// `[−(2^W − 1), 2^W − 1]`, and `k ← (k − d_i) / 2^W = ⌊k / 2^W⌋ | 1` (`k − d_i` is `k` with its
+/// low `W + 1` bits set to `1 0…0`), the top digit being the odd remainder, below `2^W`.
+fn recode<const W: u32>(scalar: &Scalar) -> Recoded {
+    use ff::PrimeField as _;
+    use subtle::ConditionallySelectable as _;
+
+    let bytes = Secret::new(scalar.to_le_bytes());
+    let mut k = Secret::new([0u64; 4]);
+    for (limb, chunk) in k.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *limb = u64::from_le_bytes(*chunk);
+    }
+    let even = !scalar.is_odd();
+    // p − k, with the borrow carried by hand
+    let mut negated = Secret::new([0u64; 4]);
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (d, b1) = MODULUS_LIMBS[i].overflowing_sub(k[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        negated[i] = d;
+        borrow = u64::from(b1 | b2);
+    }
+    for i in 0..4 {
+        k[i] = u64::conditional_select(&k[i], &negated[i], even);
+    }
+
+    let digits = 255usize.div_ceil(W as usize);
+    let mut out = Recoded {
+        digits: vec![0i8; digits],
+        negate: even,
+    };
+    let modulus = (1u64 << (W + 1)) - 1;
+    let half = 1i16 << W;
+    for digit in out.digits.iter_mut().take(digits - 1) {
+        // in [−(2^W − 1), 2^W − 1], which fits an i8 for W ≤ 7
+        *digit = ((k[0] & modulus) as i16 - half) as i8;
+        for i in 0..3 {
+            k[i] = (k[i] >> W) | (k[i + 1] << (64 - W));
+        }
+        k[3] >>= W;
+        k[0] |= 1;
+    }
+    out.digits[digits - 1] = k[0] as i8;
+    out
+}
+
+/// `±T[(|d| − 1) / 2]` for a signed odd digit `d`: every entry of the table of odd multiples is
+/// read, through `conditional_assign` with a `ct_eq` of the index, and the sign is a
+/// conditional negation.
+fn select_signed<G>(table: &[G], digit: i8, entry: &mut G)
+where
+    G: group::Group + subtle::ConditionallySelectable,
+{
+    use subtle::ConstantTimeEq as _;
+
+    let negative = digit >> 7; // all ones for a negative digit
+    let magnitude = ((digit ^ negative) - negative) as u8;
+    let index = (magnitude - 1) >> 1;
+    for (j, candidate) in table.iter().enumerate() {
+        entry.conditional_assign(candidate, (j as u8).ct_eq(&index));
+    }
+    let negated = -*entry;
+    entry.conditional_assign(&negated, subtle::Choice::from((negative & 1) as u8));
+}
+
+/// `Σ_i scalars[i] · points[i]` in constant time: Straus's method on the regular recoding of the
+/// scalars ([`recode`], windows of [`WINDOW_BITS`] bits). [`PrimeGroup::mul_ct`] is its case of
+/// one term, and [`PrimeGroup::multi_scalar_mul`] with the feature `constant-time` the general
+/// case.
 ///
-/// The table holds the odd multiples `P, 3P, …, 15P`. From the top digit down, the accumulator
-/// is doubled four times and `±T[(|d| − 1) / 2]` added: every entry is read at every digit
-/// through `conditional_assign` with a `ct_eq` of the index, and the sign is a conditional
-/// negation. The additions are `bls12_381_plus`'s complete formulas. The sequence of operations
-/// and of memory accesses is the same for every scalar and point. The scalar, its digits, the
-/// selected entries and the table (multiples of a point that may be secret) are wiped with the
-/// feature `zeroize`.
-fn mul_fixed_window<G>(point: &G, scalar: &Scalar) -> G
+/// Every digit is odd, never zero, so no table entry is the identity and the identity never
+/// enters an addition for points of order `p`: the arithmetic of `bls12_381_plus` takes a time
+/// that depends on such operands on Apple silicon when Arm's DIT is not set, which
+/// `benches/dudect.rs` measured on the library's own `sum_of_products`, a Straus method whose
+/// zero digits select the identity (`docs/constant-time.md`). Each point has a table of its odd
+/// multiples `P, 3P, …, (2^W − 1)P`, of the point negated for an even scalar. From the top digit
+/// down, the accumulator is doubled `W` times and each term's `±T_i[(|d| − 1) / 2]` added, every
+/// entry of every table read at every digit. The additions are `bls12_381_plus`'s complete
+/// formulas. The sequence of operations and of memory accesses depends on the number of terms
+/// only. The recodings, the tables (multiples of points that may be secret) and the selected
+/// entries are wiped with the feature `zeroize`.
+fn regular_straus<G>(points: &[G], scalars: &[Scalar]) -> G
 where
     G: group::Group<Scalar = Scalar> + subtle::ConditionallySelectable + Zeroize,
 {
-    use ff::{Field as _, PrimeField as _};
-    use subtle::{ConditionallySelectable as _, ConstantTimeEq as _};
+    #[cfg(feature = "constant-time")]
+    let _dit = side_channel_toolkit::dit::DitGuard::new();
+    regular_straus_w::<G, WINDOW_BITS>(points, scalars)
+}
 
-    const ENTRIES: usize = 1 << (WINDOW_BITS - 1);
-
-    // An odd scalar: k, or p − k for an even k, or 1 for k = 0.
-    let is_even = !scalar.is_odd();
-    let mut odd = Secret::new(Scalar::conditional_select(scalar, &-*scalar, is_even));
-    let is_zero = odd.is_zero();
-    *odd = Scalar::conditional_select(&odd, &Scalar::ONE, is_zero);
-
-    // Its 64 signed odd digits.
-    let bytes = Secret::new(odd.to_le_bytes());
-    let mut limbs = Secret::new([0u64; 4]);
-    for (limb, chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
-        *limb = u64::from_le_bytes(*chunk);
+/// [`regular_straus`] with windows of `W` bits (2 to 7).
+fn regular_straus_w<G, const W: u32>(points: &[G], scalars: &[Scalar]) -> G
+where
+    G: group::Group<Scalar = Scalar> + subtle::ConditionallySelectable + Zeroize,
+{
+    let digits = 255usize.div_ceil(W as usize);
+    let entries = 1usize << (W - 1);
+    debug_assert_eq!(points.len(), scalars.len());
+    if points.is_empty() {
+        return G::identity();
     }
-    let mut digits = Secret::new([0i8; DIGITS]);
-    for digit in digits.iter_mut().take(DIGITS - 1) {
-        // d = (k mod 32) − 16, in [−15, 15] and odd as k is odd
-        *digit = (limbs[0] & 0x1f) as i8 - 16;
-        // k ← (k − d) / 16 = ⌊k / 16⌋ | 1: k − d is k with its low 5 bits set to 10000
-        for i in 0..3 {
-            limbs[i] = (limbs[i] >> WINDOW_BITS) | (limbs[i + 1] << (64 - WINDOW_BITS));
+
+    let mut recoded = Secret::new(Vec::with_capacity(points.len()));
+    let mut tables = Secret::new(Vec::with_capacity(points.len()));
+    for (point, scalar) in points.iter().zip(scalars) {
+        let r = recode::<W>(scalar);
+        let negated = -*point;
+        let base = G::conditional_select(point, &negated, r.negate);
+        let double = base.double();
+        let mut table = vec![base; entries];
+        for i in 1..entries {
+            table[i] = table[i - 1] + double;
         }
-        limbs[3] >>= WINDOW_BITS;
-        limbs[0] |= 1;
-    }
-    // the remainder: k < 2^255 leaves ⌊k / 16^63⌋ | 1 ≤ 7
-    digits[DIGITS - 1] = limbs[0] as i8;
-
-    // P, 3P, …, 15P
-    let double = Secret::new(point.double());
-    let mut table = Secret::new([*point; ENTRIES]);
-    for i in 1..ENTRIES {
-        table[i] = table[i - 1] + *double;
+        tables.push(table);
+        recoded.push(Secret::new(r));
     }
 
     let mut entry = Secret::new(G::identity());
-    let select = |digit: i8, entry: &mut G| {
-        let negative = digit >> 7; // all ones for a negative digit
-        let magnitude = ((digit ^ negative) - negative) as u8;
-        let index = (magnitude - 1) >> 1;
-        for (j, candidate) in table.iter().enumerate() {
-            entry.conditional_assign(candidate, (j as u8).ct_eq(&index));
-        }
-        let negated = -*entry;
-        entry.conditional_assign(&negated, subtle::Choice::from((negative & 1) as u8));
-    };
-    select(digits[DIGITS - 1], &mut entry);
-    let mut acc = *entry;
-    for &digit in digits.iter().rev().skip(1) {
-        for _ in 0..WINDOW_BITS {
+    let mut acc = G::identity();
+    for (n, (r, table)) in recoded.iter().zip(tables.iter()).enumerate() {
+        select_signed(table, r.digits[digits - 1], &mut entry);
+        acc = if n == 0 { *entry } else { acc + *entry };
+    }
+    for i in (0..digits - 1).rev() {
+        for _ in 0..W {
             acc = acc.double();
         }
-        select(digit, &mut entry);
-        acc += *entry;
+        for (r, table) in recoded.iter().zip(tables.iter()) {
+            select_signed(table, r.digits[i], &mut entry);
+            acc += *entry;
+        }
     }
-    let negated = -acc;
-    acc.conditional_assign(&negated, is_even);
-    G::conditional_select(&acc, &G::identity(), is_zero)
+    acc
 }
-
-/// The most terms that one call of `bls12_381_plus`'s `sum_of_products` gets. Below 128 terms it
-/// is a constant-time Straus method, from 128 on a Pippenger method that branches on the digits
-/// of the scalars, so [`PrimeGroup::multi_scalar_mul`] cuts longer sums into pieces of this size.
-const CT_MSM_TERMS: usize = 64;
 
 impl PrimeGroup for G1Projective {
     const ENCODED_LEN: usize = 48;
@@ -431,7 +501,7 @@ impl PrimeGroup for G1Projective {
         if !cfg!(feature = "constant-time") {
             return group::Wnaf::new().scalar(scalar).base(*self);
         }
-        mul_fixed_window(self, scalar)
+        regular_straus(core::slice::from_ref(self), core::slice::from_ref(scalar))
     }
 
     fn multi_scalar_mul(points: &[Self], scalars: &[Scalar]) -> Self {
@@ -439,11 +509,7 @@ impl PrimeGroup for G1Projective {
         if !cfg!(feature = "constant-time") {
             return Self::multi_scalar_mul_vartime(points, scalars);
         }
-        points
-            .chunks(CT_MSM_TERMS)
-            .zip(scalars.chunks(CT_MSM_TERMS))
-            .map(|(points, scalars)| Self::sum_of_products(points, scalars))
-            .sum()
+        regular_straus(points, scalars)
     }
 
     fn multi_scalar_mul_vartime(points: &[Self], scalars: &[Scalar]) -> Self {
@@ -483,7 +549,7 @@ impl PrimeGroup for G2Projective {
         if !cfg!(feature = "constant-time") {
             return group::Wnaf::new().scalar(scalar).base(*self);
         }
-        mul_fixed_window(self, scalar)
+        regular_straus(core::slice::from_ref(self), core::slice::from_ref(scalar))
     }
 
     fn multi_scalar_mul(points: &[Self], scalars: &[Scalar]) -> Self {
@@ -491,11 +557,7 @@ impl PrimeGroup for G2Projective {
         if !cfg!(feature = "constant-time") {
             return Self::multi_scalar_mul_vartime(points, scalars);
         }
-        points
-            .chunks(CT_MSM_TERMS)
-            .zip(scalars.chunks(CT_MSM_TERMS))
-            .map(|(points, scalars)| Self::sum_of_products(points, scalars))
-            .sum()
+        regular_straus(points, scalars)
     }
 
     fn multi_scalar_mul_vartime(points: &[Self], scalars: &[Scalar]) -> Self {
@@ -586,6 +648,10 @@ impl Pairing for Bls12_381 {
     const SUITE_ID: &'static str = suite_ids::PAIRING;
 
     fn multi_pairing(pairs: &[(G1Projective, G2Projective)]) -> Gt {
+        // a pairing may take a secret (the holder's check of its credential): Arm's DIT, with the
+        // feature `constant-time` (module docs)
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
         let g1: Vec<G1Projective> = pairs.iter().map(|(p, _)| *p).collect();
         let mut g1_affine = vec![G1Affine::identity(); g1.len()];
         G1Projective::batch_normalize(&g1, &mut g1_affine);
@@ -791,11 +857,95 @@ mod tests {
         assert!(!p3.is_valid() && bool::from((p3 + p3 + p3).is_identity()));
     }
 
-    /// Both multi-scalar multiplications are the sum of the products, for lengths around the
-    /// pieces of 64 terms of the constant-time one and around the 128 terms from which
-    /// `sum_of_products` would switch to Pippenger, with the identity, `0` and `±1` among the
-    /// inputs. `G_T` takes the default methods.
-    /// [`PrimeGroup::mul_ct`] (the fixed window of 4 bits in `G_1` and `G_2`, the default `*` in
+    /// [`MODULUS_LIMBS`] is the scalar field's modulus: `p − 1` is the largest scalar.
+    #[test]
+    fn the_modulus_limbs_are_the_scalar_fields_modulus() {
+        let mut be = Vec::new();
+        for limb in MODULUS_LIMBS.iter().rev() {
+            be.extend(limb.to_be_bytes());
+        }
+        assert_eq!(be, Scalar::modulus_be());
+    }
+
+    /// The regular recoding: every digit odd and of at most `W` bits, and `Σ d_i 2^{W i}` the
+    /// scalar if it is odd and `p − k` (with the point negated) if it is even, `p` for zero,
+    /// for windows of 2 to 7 bits.
+    #[test]
+    fn the_regular_recoding_has_odd_digits_and_sums_to_the_scalar() {
+        fn check<const W: u32>(scalars: &[Scalar]) {
+            let base = Scalar::from(1u64 << W);
+            for k in scalars {
+                let r = recode::<W>(k);
+                assert_eq!(r.digits.len(), 255usize.div_ceil(W as usize));
+                let mut sum = Scalar::ZERO;
+                for &d in r.digits.iter().rev() {
+                    assert!(
+                        d % 2 != 0 && i32::from(d).abs() < 1 << W,
+                        "digit {d} of W = {W}"
+                    );
+                    let d = if d < 0 {
+                        -Scalar::from(u64::from(d.unsigned_abs()))
+                    } else {
+                        Scalar::from(d as u64)
+                    };
+                    sum = sum * base + d;
+                }
+                let even = !bool::from(ff::PrimeField::is_odd(k));
+                assert_eq!(bool::from(r.negate), even);
+                // p − k is −k modulo p (p for k = 0, which is 0)
+                assert_eq!(sum, if even { -*k } else { *k }, "W = {W}");
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut scalars = vec![
+            Scalar::ZERO,
+            Scalar::ONE,
+            -Scalar::ONE,
+            -Scalar::from(2u64),
+            Scalar::from(2u64),
+        ];
+        scalars.extend((0..64).map(|_| Scalar::uniform(&mut rng)));
+        check::<2>(&scalars);
+        check::<3>(&scalars);
+        check::<4>(&scalars);
+        check::<5>(&scalars);
+        check::<6>(&scalars);
+        check::<7>(&scalars);
+    }
+
+    /// [`regular_straus_w`] is the sum of the products at every window size, with the identity,
+    /// zero, one, minus one and equal points among the terms.
+    #[test]
+    fn the_regular_straus_method_is_the_sum_of_the_products_at_every_window() {
+        fn check<G: PrimeGroup<Scalar = Scalar> + subtle::ConditionallySelectable>(
+            rng: &mut StdRng,
+        ) {
+            for n in [1usize, 2, 3, 5] {
+                let mut points: Vec<G> = (0..n).map(|_| G::uniform(rng)).collect();
+                let mut scalars: Vec<Scalar> = (0..n).map(|_| Scalar::uniform(rng)).collect();
+                if n >= 3 {
+                    points[0] = G::identity();
+                    points[2] = points[1];
+                    scalars[1] = -Scalar::ONE;
+                }
+                if n == 5 {
+                    scalars[3] = Scalar::ZERO;
+                    scalars[4] = Scalar::ONE;
+                }
+                let sum: G = points.iter().zip(&scalars).map(|(p, s)| *p * s).sum();
+                assert_eq!(regular_straus_w::<G, 2>(&points, &scalars), sum);
+                assert_eq!(regular_straus_w::<G, 3>(&points, &scalars), sum);
+                assert_eq!(regular_straus_w::<G, 4>(&points, &scalars), sum);
+                assert_eq!(regular_straus_w::<G, 5>(&points, &scalars), sum);
+                assert_eq!(regular_straus_w::<G, 6>(&points, &scalars), sum);
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(13);
+        check::<G1Projective>(&mut rng);
+        check::<G2Projective>(&mut rng);
+    }
+
+    /// [`PrimeGroup::mul_ct`] (the regular Straus method in `G_1` and `G_2`, the default `*` in
     /// `G_T`) is the group's `*`: at the edges of the windows (0, 1, −1, every one-digit scalar,
     /// 2^254 and 2^254 − 1, a scalar of all-ones nibbles below p), at the identity and at
     /// uniform points and scalars.
@@ -828,6 +978,10 @@ mod tests {
         check::<Gt>(&mut rng);
     }
 
+    /// Both multi-scalar multiplications are the sum of the products, for lengths up to 200 terms,
+    /// around the 128 terms from which the library's variable-time `sum_of_products_vartime`
+    /// switches to Pippenger, with the identity, `0` and `±1` among the inputs. `G_T` takes the
+    /// default methods.
     #[test]
     fn multi_scalar_multiplication_is_the_sum_of_the_products() {
         fn check<G: PrimeGroup>(lengths: &[usize], rng: &mut StdRng) {

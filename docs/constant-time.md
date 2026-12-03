@@ -187,44 +187,65 @@ the wiping. They do not grow with the number of measurements as a steady depende
 DIT removed them in these runs. Two explanations fit: a dependence on the values (the fixed
 class's sparse scalars select the identity, whose `X` and `Z` coordinates are zero, in most
 additions), or the processor's history effect described under the method (the fixed class
-repeats its values). A screening with two fixed classes would tell them apart. Not resolved, and
-the pairing-based code does not set DIT.
+repeats its values). A screening with two fixed classes would tell them apart; the next section
+does, and resolves it.
 
-## The fixed-window multiplication `PrimeGroup::mul_ct`
+## The regular Straus method (`PrimeGroup::mul_ct`, `PrimeGroup::multi_scalar_mul`)
 
-After 0.2.0 the crate multiplies by a secret scalar through `PrimeGroup::mul_ct` (module
-`curve`), not `bls12_381_plus`'s `*`, whose double-and-add-always costs 255 doublings and 255
-additions. `mul_ct` recodes the scalar regularly (Joye–Tunstall) into 64 signed odd digits in
-`[−15, 15]`, reads every entry of a table of the odd multiples `P, 3P, …, 15P` with a
-constant-time selection at every digit, and negates the entry with a constant-time selection.
-The result is the group's `*`, at the edges of the windows too (unit test
-`constant_time_multiplication_is_the_groups_multiplication`), so no output of the crate changes.
+After 0.2.0 the crate no longer uses `bls12_381_plus`'s scalar multiplications on secrets. A
+product `x·P` (`PrimeGroup::mul_ct`) and a sum of products `Σ x_i·P_i`
+(`PrimeGroup::multi_scalar_mul`) with a secret scalar or point both take the crate's Straus method
+on the regular (Joye–Tunstall) recoding of the scalars (`regular_straus`, module `curve`):
 
-A first version used unsigned digits in `[0, 15]` with the identity as the table entry of the
-digit 0. `benches/dudect.rs` flagged it in `G_1` without DIT, in every run (2026-12-02, Apple M5
-Max, rustc 1.100.0, `DUDECT_SCALE=2`, load average 6 to 17):
+- each scalar `k` is replaced by `p − k` if it is even, and its point negated, with constant-time
+  selections (zero becomes `p`), so it is odd; it is then recoded into 51 signed odd digits in
+  `[−31, 31]` (windows of 5 bits), none of them zero;
+- each point gets a table of its odd multiples `P, 3P, …, 31P`, every entry of which is read with
+  a constant-time selection at every digit, and the entry is negated with a constant-time
+  selection;
+- the accumulator starts from the top digits and takes 5 doublings and one addition per term and
+  digit. No digit is zero, so the identity, whose `X` and `Z` coordinates are zero, never enters an
+  addition.
 
-| target (no DIT) | run 1 | run 2 | run 3 | with DIT |
+With the feature `constant-time`, these multiplications and `multi_pairing` run with Arm's DIT
+set (side-channel-toolkit's guard). With `zeroize`, the digits, the tables and the selected entry
+are wiped before they return. The results are the group's `*` and sum of products, at every
+window width from 2 to 7 and with the identity, equal points, `0` and `±1` among the inputs (unit
+tests in module `curve`), so no output of the crate changes. Without the feature
+`constant-time`, both are the library's variable-time wNAF and multi-scalar multiplication.
+
+Why. A screening with two fixed classes (`benches/dudect.rs`: sparse scalars `2^254` against
+dense ones, and dense against random) separates a dependence on the values from the processor's
+history effect: only the first pair differs in value structure. On an Apple M5 Max
+(2026-12-02, rustc 1.100.1, `DUDECT_SCALE=2`, load average 3 to 9), the library's
+`sum_of_products` flagged sparse against dense (|t| up to 29.6) and passed dense against random,
+so its time depends on the values: its zero digits select the identity. A first fixed-window
+`mul_ct` with unsigned digits and the identity at digit 0 flagged the same way in `G_1` (|t| 6.1
+to 7.4), and signed odd digits removed that flag. The regular Straus method (max |t|, above 4.5 is
+a leak):
+
+| target | no DIT, run 1 | run 2 | run 3 | DIT set by the code, runs 1–3 |
 |---|---:|---:|---:|---:|
-| `G_1` `*` (double-and-add-always) | 1.4 | 1.5 | – | 1.7 |
-| `G_1` fixed window, identity at digit 0 | 7.4 | 6.1 | 7.2 | 1.2 |
-| `G_2` fixed window, identity at digit 0 | 2.3 | 1.5 | 1.3 | 1.6 |
-| `G_1` fixed window, signed odd digits (`mul_ct`) | 0.8 | – | – | – |
-| `G_2` fixed window, signed odd digits (`mul_ct`) | 2.7 | – | – | – |
+| `G_1` sum of 4 terms, sparse vs dense | 4.30 | 4.97 | 5.23 | 1.12 / 1.50 / 1.91 |
+| `G_1` sum of 4 terms, dense vs random | 1.77 | 2.06 | 2.11 | 1.31 / 1.40 / 1.55 |
+| `G_2` sum of 2 terms, sparse vs dense | 2.16 | 1.07 | 1.51 | 0.98 / 1.13 / 2.01 |
+| `G_2` sum of 2 terms, dense vs random | 1.42 | 1.39 | 1.19 | 0.89 / 1.82 / 2.05 |
 
-(max |t|; above 4.5 is a leak.) The fixed class's sparse scalar has almost every digit 0, so the
-first version added the identity, whose `X` and `Z` coordinates are zero, in almost every window:
-the time of that arithmetic depends on such operands on this processor when DIT is not set. With
-signed odd digits no digit is 0, the identity never enters an addition, and the flag is gone.
-This supports the first of the two explanations given above for the intermittent flags of the
-multi-scalar multiplication, which selects the identity for a zero digit too and still flags
-intermittently without DIT (|t| up to 17 in the same session, on `main` as well). A
-multi-scalar multiplication on the same regular recoding, or DIT set around the pairing-based
-code with secrets, would remove it; neither is done yet.
+Without DIT the sum of four terms in `G_1` stays at the threshold. The control, the library's
+unchanged double-and-add-always `G_1` `*`, which has no table and no zero digit, flagged 17 to 33
+in the same runs without DIT, so the residue is the processor's, not the method's: the Apple M
+series' data memory-dependent prefetcher (GoFetch, 2024) and load-value predictor (FLOP, 2025)
+react to the values in memory, and the GoFetch authors observed that DIT turns the prefetcher off
+on the M3 and later. With DIT set by the code itself, every pairing-based target of
+`benches/dudect.rs` passed three runs (max |t| 3.18), the protocol targets included (max 2.54).
+These are observations of the researchers and of this screening, not guarantees from Apple.
 
-`mul_ct` is about 1.7 times faster than `*` (`G_1` 105 µs against 178 µs, `G_2` 266 µs against
-469 µs in the screening above). Without the feature `constant-time` it is a variable-time wNAF,
-as the multi-scalar multiplication is.
+Cost. Windows of 2 to 6 bits were measured; 5 is the fastest. A single multiplication takes 0.56
+to 0.58 times the time of the library's `*` (`G_1` and `G_2`), and a sum about 0.95 times that of
+`sum_of_products`. In `benches/pcreds.rs` against `main` (the median of three rounds), a proof
+takes 0.84 to 0.87 times its time, an attestation about 0.85, `request` 0.88 to 0.92, a tag's
+evaluation 0.59 to 0.75, `BlindIssue` 0.68 to 0.78 and `Unblind` 0.84 to 0.91; verification,
+which takes the variable-time path and DIT around the pairings only, is unchanged (1.00).
 
 ## The features `constant-time` and `zeroize`
 
@@ -621,8 +642,8 @@ sample of `ScalarField::uniform`).
 - **Speed.** A single scalar multiplication of `bls12_381_plus` is double-and-add-always, without
   the GLV endomorphism: measured on its own, a constant-time `G_1` multiplication costs about 3.1
   times arkworks' variable-time one, a `G_2` multiplication 1.8 times, an inversion 3.7 times and
-  a pairing 1.1 times. Its multi-scalar multiplication `sum_of_products`, which the crate uses for
-  every sum of two products or more, is on par with arkworks' variable-time one (0.93 to 1.11
+  a pairing 1.1 times. Its multi-scalar multiplication `sum_of_products`, which the crate used
+  for every sum of two products or more until the regular Straus method replaced both (above), is on par with arkworks' variable-time one (0.93 to 1.11
   times for two to six terms in `G_1`) and 2.5 to 3.8 times faster than one multiplication per
   term. In the protocol benchmark (`benches/pcreds.rs`, with arkworks, the port with one
   multiplication per term and the code with the multi-scalar multiplication interleaved in one
@@ -631,17 +652,17 @@ sample of `ScalarField::uniform`).
   multiplication per term: an attestation 1.5 to 1.6 times, the recipient's check 1.3 to 1.5
   times, the helper's check of a request 1.2 to 1.4 times, a membership proof and its check 1.3
   to 1.4 times, unblinding 1.3 to 1.6 times, `request` 1.9 to 2.3 times and `BlindIssue` 1.9 to
-  2.7 times. What remains is mostly single multiplications with a secret scalar, which
-  `sum_of_products` hands to the double-and-add: the tags' evaluation and the clauses of their
+  2.7 times. What remained was mostly single multiplications with a secret scalar, which
+  `sum_of_products` handed to the double-and-add, and which `mul_ct` now takes 0.56 to 0.58 times
+  as long: the tags' evaluation and the clauses of their
   proofs, `g_1·u` in the `BlindIssue` of `Σ-PS`, the multiplication by `1/(x + e)` in that of
   `Σ-BBS`, the first component of a show, and the prover's check of its witness
   (`is_satisfied_by`), which evaluates each relation once more before every proof.
 - **Verification** recomputes the commitments of the proofs with the variable-time multi-scalar
   multiplication (wNAF for a single term). The rest of its cost is the pairings (1.1 times
   arkworks) and the hash to the curve (1.9 times).
-- **Secret digits in memory.** With `constant-time`, `sum_of_products` wipes the signed digits it
-  derives from the scalars of a sum before it returns (`bls12_381_plus` 0.10.1, with
-  `elliptic-curve-tools` 0.4.0). Without it, the variable-time multiplication copies the scalars,
+- **Secret digits in memory.** With `zeroize`, the regular Straus method wipes the recoded digits
+  of the scalars, its tables and the selected entry before it returns. Without `constant-time`, the variable-time multiplication copies the scalars,
   their signed digits and, for a single term, their wNAF form into heap buffers that it does not
   wipe (module `curve`).
 - **Jali's prover and `ntru-trapdoor`** run in constant time as far as checked with the feature

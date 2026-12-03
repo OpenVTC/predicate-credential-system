@@ -30,8 +30,8 @@ rustdoc-args = ["--html-in-header", "docs/katex-header.html", "--cfg", "docsrs"]
 # `bls12_381` whose operations are constant time unless noted (screened by benches/dudect.rs) and
 # which encodes G_T, which this crate's proofs hash. Pinned to one release: read the diff of a new
 # release before moving (one maintainer). 0.10.0 dropped `crypto-bigint` 0.5 (RUSTSEC-2026-0387).
-# 0.10.1 takes `elliptic-curve-tools` 0.4.0, whose constant-time multi-scalar multiplication wipes
-# the signed digits it derives from the scalars.
+# 0.10.1 takes `elliptic-curve-tools` 0.4.0, whose multi-scalar multiplication this crate uses
+# only in variable time, for public scalars: its own constant-time one is in `curve`.
 # The crate is written against zkcrypto's `ff` and `group` 0.14 traits (module `curve`), which
 # `bls12_381_plus` implements, so that another implementation of these traits can replace it.
 bls12_381_plus = "=0.10.1"
@@ -108,10 +108,11 @@ voleith       = { version = "=0.1.0", optional = true, default-features = false 
 # (`ConstantTimeEq`) for the secrets of the UOV and lattice instantiations. Already in Cargo.lock
 # through bls12_381_plus (same version, no new crate).
 subtle        = { version = "2.6", default-features = false }
-# Optional (features `lattice` and `uov`, whose code alone uses it): Arm's DIT around the
-# computations on secrets (with the feature `constant-time`), the hooks of the constant-time check
-# under Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use
-# `unsafe` code for them.
+# Optional (features `constant-time`, `lattice` and `uov`): Arm's DIT around the computations on
+# secrets (with the feature `constant-time`: the constant-time scalar multiplications and the
+# pairing of `curve`, and the lattice and UOV code), the hooks of the constant-time check under
+# Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use `unsafe`
+# code for them.
 side-channel-toolkit = { version = "0.1.3", optional = true, default-features = false, features = ["std"] }
 # Optional (feature `parallel`): rayon, for the attestation verifications of a credential request
 # (`pcreds::Protocol::evaluate_request`), which then run in parallel. Already in Cargo.lock through
@@ -196,8 +197,9 @@ required-features = ["uov"]
 default     = ["constant-time", "zeroize", "simd", "uov"]
 # On by default: turn it off only where nobody who must not learn a secret can time the code
 # (README, "Constant time"). The constant-time measures that cost time. In the pairing-based
-# code, the constant-time multi-scalar multiplication of the sums with secret scalars
-# (`PrimeGroup::multi_scalar_mul`, which without the feature is the variable-time one). In the
+# code, the constant-time multiplications by secret scalars (`PrimeGroup::mul_ct` and
+# `PrimeGroup::multi_scalar_mul`, the crate's regular Straus method, which without the feature
+# are the variable-time ones) and Arm's DIT around them and around the pairing. In the
 # UOV instantiation, Arm's DIT around its computations on secrets, the masked search for a pivot
 # of its Gaussian elimination, the comparison of its secret keys without an early exit, and the
 # products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (`uov` and
@@ -208,7 +210,7 @@ default     = ["constant-time", "zeroize", "simd", "uov"]
 # preimages, the full scan of its key-generation sampler and Arm's DIT around SampPre). The
 # measures that cost nothing stay: constant-time comparisons, masked reductions, and the
 # constant-time scalar multiplications of the curve library.
-constant-time = ["uov?/constant-time", "voleith?/constant-time", "jali?/constant-time", "ntru-trapdoor?/constant-time"]
+constant-time = ["dep:side-channel-toolkit", "uov?/constant-time", "voleith?/constant-time", "jali?/constant-time", "ntru-trapdoor?/constant-time"]
 # The hooks of side-channel-toolkit (in this crate, quadric-uov and voleith), Jali and
 # ntru-trapdoor as Valgrind's client requests, for the check of `tests/ct_valgrind.rs`
 # (docs/constant-time.md).

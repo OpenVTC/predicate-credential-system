@@ -482,6 +482,67 @@ fn curve() {
             let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
         },
     );
+    // Two fixed classes, to tell a dependence on the values from the processor's history effect
+    // (both classes repeat their values): the sparse scalars, whose digits are almost all zero
+    // and select the identity, against fixed dense ones (a fixed uniform scalar per term, with
+    // nonzero digits), and the dense ones against random scalars.
+    let dense: Vec<Fr> = (0..4).map(|_| Fr::uniform(&mut rng)).collect();
+    let sparse_or_dense = |n: usize| {
+        let dense = dense.clone();
+        move |class: usize, _: &mut StdRng| -> Vec<Fr> {
+            if class == 0 {
+                vec![fixed; n]
+            } else {
+                dense[..n].to_vec()
+            }
+        }
+    };
+    let dense_or_random = |n: usize| {
+        let dense = dense.clone();
+        move |class: usize, rng: &mut StdRng| -> Vec<Fr> {
+            if class == 0 {
+                dense[..n].to_vec()
+            } else {
+                (0..n).map(|_| Fr::uniform(rng)).collect()
+            }
+        }
+    };
+    screen(
+        "G1 multi-scalar multiplication, 4 terms, sparse vs dense",
+        10_000,
+        1,
+        sparse_or_dense(4),
+        |k| {
+            let _ = black_box(G1::multi_scalar_mul(&points1, k));
+        },
+    );
+    screen(
+        "G1 multi-scalar multiplication, 4 terms, dense vs random",
+        10_000,
+        1,
+        dense_or_random(4),
+        |k| {
+            let _ = black_box(G1::multi_scalar_mul(&points1, k));
+        },
+    );
+    screen(
+        "G2 multi-scalar multiplication, 2 terms, sparse vs dense",
+        3_000,
+        1,
+        sparse_or_dense(2),
+        |k| {
+            let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
+        },
+    );
+    screen(
+        "G2 multi-scalar multiplication, 2 terms, dense vs random",
+        3_000,
+        1,
+        dense_or_random(2),
+        |k| {
+            let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
+        },
+    );
     let fixed_x = Fr::from(0x1234_5678_9abc_def0u64).square();
     screen(
         "Fr inversion",
