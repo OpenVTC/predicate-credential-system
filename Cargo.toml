@@ -38,11 +38,10 @@ bls12_381_plus = "=0.10.1"
 ff            = { version = "0.14", default-features = false }
 group         = { version = "0.14", default-features = false, features = ["alloc"] }
 # RFC 9380 `expand_message_xmd` with SHA-256 for `bls12_381_plus`'s hash to G_1 and G_2, whose
-# interface takes `hash2curve` 0.14 and `sha2` 0.11 (renamed: this crate's own hashing stays on
-# `sha2` 0.10).
+# interface takes `hash2curve` 0.14 and `sha2` 0.11. This crate's own hashing (SHA-256 of the
+# random oracles and of the embedded lattice parameter sets) uses the same `sha2`.
 hash2curve    = { version = "0.14", default-features = false }
-sha2-0-11     = { package = "sha2", version = "0.11", default-features = false }
-sha2          = { version = "0.10", default-features = false, features = ["std"] }
+sha2          = { version = "0.11", default-features = false }
 # The random number generator traits of every randomized algorithm (`RngCore + CryptoRng`), those
 # of rand 0.8.
 rand_core     = { version = "0.6", default-features = false }
@@ -100,8 +99,9 @@ shake         = "0.1"
 # VOLE-in-the-head proof system (voleith, the FAEST v2 building blocks with constraints of any
 # degree), behind the instantiation Σ-UOV + Tag_Hash. Unlike this crate, they use `unsafe` code,
 # for vector instructions (docs/design-notes.md, "The UOV instantiation"). Pinned to one release,
-# like Jali and ntru-trapdoor.
-uov           = { package = "quadric-uov", version = "=0.1.0", optional = true, default-features = false }
+# like Jali and ntru-trapdoor. quadric-uov 0.1.1 changes only its documentation: the code, the API
+# and the outputs are those of 0.1.0.
+uov           = { package = "quadric-uov", version = "=0.1.1", optional = true, default-features = false }
 voleith       = { version = "=0.1.0", optional = true, default-features = false }
 # Optional (features `uov` and `lattice`): equality without an early exit (`ConstantTimeEq`) for
 # the secrets of the UOV and lattice instantiations. Already in Cargo.lock through bls12_381_plus
@@ -111,7 +111,7 @@ subtle        = { version = "2.6", optional = true, default-features = false }
 # computations on secrets (with the feature `constant-time`), the hooks of the constant-time check
 # under Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use
 # `unsafe` code for them.
-side-channel-toolkit = { version = "0.1.1", optional = true, default-features = false, features = ["std"] }
+side-channel-toolkit = { version = "0.1.3", optional = true, default-features = false, features = ["std"] }
 # Optional (feature `parallel`): rayon, for the attestation verifications of a credential request
 # (`pcreds::Protocol::evaluate_request`), which then run in parallel. Already in Cargo.lock through
 # arkworks and Jali (same version, no new crate); it has no default features.
@@ -129,7 +129,7 @@ criterion = "0.8"
 serde_json = "1"
 # TEST ONLY: the BBS crate of the Affinidi / OpenVTC stack (IETF BBS on `bls12_381_plus`), pinned,
 # for the interoperability tests of `pcreds::pairing::ietf` (tests/bbs_ietf_interop.rs).
-affinidi-bbs = "=0.3.3"
+affinidi-bbs = "=0.5.0"
 # Thread pools of a chosen width for tests/lattice_parallel.rs (the attestation verifications run
 # in batches of the pool's width). Already in Cargo.lock (criterion, arkworks, Jali).
 rayon     = "1"
