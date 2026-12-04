@@ -1,0 +1,22 @@
+# Valgrind suppressions for tests/ct_valgrind.rs: two branches of bls12_381_plus 0.10.1 on values
+# derived from secrets that cannot go the other way, met in the variant `pairing`. Each is the
+# `CtOption::unwrap` of an inverse whose input is never zero, so it reveals nothing:
+#
+# - `G1Projective::batch_normalize` inverts the product of the z-coordinates of the points that
+#   are not the identity, which is never zero;
+# - the final exponentiation inverts the Miller loop result, which the library keeps nonzero by
+#   construction ("we uphold the invariant that the enclosed value is nonzero").
+#
+# Only these two frames are suppressed: any other branch on a secret is still reported.
+{
+   bls12_381_plus batch_normalize: unwrap of the inverse of a nonzero product
+   Memcheck:Cond
+   fun:unwrap<bls12_381_plus::fp::Fp>
+   fun:*bls12_381_plus*G1Projective*batch_normalize*
+}
+{
+   bls12_381_plus final_exponentiation: unwrap of the inverse of a nonzero Miller loop result
+   Memcheck:Cond
+   fun:unwrap<bls12_381_plus::fp12::Fp12>
+   fun:*bls12_381_plus*MillerLoopResult*final_exponentiation*
+}
