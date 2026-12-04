@@ -103,8 +103,8 @@ shake         = "0.1"
 # and the outputs are those of 0.1.0.
 uov           = { package = "quadric-uov", version = "=0.1.1", optional = true, default-features = false }
 voleith       = { version = "=0.1.0", optional = true, default-features = false }
-# Constant-time selection and equality: the table lookups of the fixed-window scalar
-# multiplication (`curve::PrimeGroup::mul_ct`), and equality without an early exit
+# Constant-time selection and equality: the table lookups and sign selections of the regular
+# Straus method (`curve::PrimeGroup::mul_ct` and `multi_scalar_mul`), and equality without an early exit
 # (`ConstantTimeEq`) for the secrets of the UOV and lattice instantiations. Already in Cargo.lock
 # through bls12_381_plus (same version, no new crate).
 subtle        = { version = "2.6", default-features = false }
@@ -196,7 +196,11 @@ required-features = ["uov"]
 [features]
 default     = ["constant-time", "zeroize", "simd", "uov"]
 # On by default: turn it off only where nobody who must not learn a secret can time the code
-# (README, "Constant time"). The constant-time measures that cost time. In the pairing-based
+# (README, "Constant time"). With it the computations on secrets run in constant time, as far as
+# the checks of docs/constant-time.md go. Without it they may run in variable time and the crate
+# claims nothing about timing attacks: what remains is the security of the paper's proofs and,
+# with `zeroize`, the wiping of secrets. The feature holds the constant-time measures that cost
+# time. In the pairing-based
 # code, the constant-time multiplications by secret scalars (`PrimeGroup::mul_ct` and
 # `PrimeGroup::multi_scalar_mul`, the crate's regular Straus method, which without the feature
 # are the variable-time ones) and Arm's DIT around them and around the pairing. In the
@@ -207,9 +211,7 @@ default     = ["constant-time", "zeroize", "simd", "uov"]
 # the features of the same name of Jali (its sampler, rejection tests, products with secrets,
 # witness mapping, modular arithmetic and Arm's DIT around its provers) and of `ntru-trapdoor`
 # (the tie test of its base draw, the Bernoulli threshold on every trial, the comparison of
-# preimages, the full scan of its key-generation sampler and Arm's DIT around SampPre). The
-# measures that cost nothing stay: constant-time comparisons, masked reductions, and the
-# constant-time scalar multiplications of the curve library.
+# preimages, the full scan of its key-generation sampler and Arm's DIT around SampPre).
 constant-time = ["dep:side-channel-toolkit", "uov?/constant-time", "voleith?/constant-time", "jali?/constant-time", "ntru-trapdoor?/constant-time"]
 # The hooks of side-channel-toolkit (in this crate, quadric-uov and voleith), Jali and
 # ntru-trapdoor as Valgrind's client requests, for the check of `tests/ct_valgrind.rs`

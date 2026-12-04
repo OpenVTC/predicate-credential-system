@@ -13,8 +13,9 @@
 //!
 //! * **curve**: the primitives of `bls12_381_plus` (module `curve`) that the crate calls with
 //!   secrets: scalar multiplication in `G_1` and `G_2` (the library's `*` and the crate's
-//!   fixed-window `PrimeGroup::mul_ct`, which the crate uses for secrets), the multi-scalar multiplication
-//!   `PrimeGroup::multi_scalar_mul` (two and four terms in `G_1`, two in `G_2`), inversion and
+//!   `PrimeGroup::mul_ct`, the regular Straus method, which the crate uses for secrets), the
+//!   multi-scalar multiplication `PrimeGroup::multi_scalar_mul` (two and four terms in `G_1`, two
+//!   in `G_2`, with fixed sparse, fixed dense and random scalars), inversion and
 //!   multiplication of scalars, and a pairing with a secret `G_1` input. Before the crate moved
 //!   from arkworks to `bls12_381_plus`, this group also measured arkworks' primitives, which leak
 //!   (`docs/constant-time.md`).
@@ -421,11 +422,11 @@ fn curve() {
     screen("G2 scalar multiplication", 3_000, 1, pick, |k| {
         let _ = black_box(g2 * *k);
     });
-    // the crate's own multiplication by a secret scalar (`PrimeGroup::mul_ct`, a fixed window of
-    // 4 bits): the sparse scalar's windows are almost all the digit 0, whose table entry is the
-    // identity, against random digits
+    // the crate's own multiplication by a secret scalar (`PrimeGroup::mul_ct`, the regular Straus
+    // method of one term): the sparse scalar against random ones, whose recodings both have odd
+    // nonzero digits only
     screen(
-        "G1 fixed-window multiplication (mul_ct)",
+        "G1 regular Straus multiplication (mul_ct)",
         10_000,
         2,
         pick,
@@ -434,7 +435,7 @@ fn curve() {
         },
     );
     screen(
-        "G2 fixed-window multiplication (mul_ct)",
+        "G2 regular Straus multiplication (mul_ct)",
         3_000,
         1,
         pick,

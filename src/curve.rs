@@ -21,8 +21,8 @@
 //! library's scalar multiplications on secrets. A product or a sum of products with a secret
 //! scalar or point ([`PrimeGroup::mul_ct`], [`PrimeGroup::multi_scalar_mul`]) is this crate's
 //! Straus method on the regular (Joye–Tunstall) recoding of the scalars, in windows of 5 bits
-//! (`regular_straus`): every digit is odd, never zero, so the identity, whose coordinates are
-//! zero, never enters an addition. The library's own `sum_of_products`, a Straus method whose zero
+//! (`regular_straus`): every digit is odd, never zero, so no table entry is the identity, whose
+//! coordinates are zero. The library's own `sum_of_products`, a Straus method whose zero
 //! digits select the identity, ran measurably faster on sparse scalars than on dense ones on
 //! Apple silicon without DIT (`benches/dudect.rs`, two fixed classes, |t| up to 30), and its
 //! double-and-add-always costs 255 additions; the regular Straus method is 1.7 times faster than
@@ -38,13 +38,24 @@
 //! whose inputs are public, [`Gt`]'s subgroup check, which runs on public input only, and
 //! [`PrimeGroup::multi_scalar_mul_vartime`], which is for public scalars only.
 //!
+//! The regular Straus method needs points of the prime-order subgroup: for an even scalar it
+//! computes `(p − k) · (−P)`, which is `k · P` only when `p · P` is the identity. BLS12-381's
+//! curves have cofactors, so they hold other points, and `bls12_381_plus`'s types can represent
+//! them. Every point that this crate multiplies by a secret is a generator, a hash to the curve, a
+//! combination of such points or a received point that passed the subgroup check (decoding,
+//! [`PrimeGroup::is_valid`], `admissible_key`). `tests/ct_valgrind.rs` runs these multiplications
+//! and a pairing of secret points under Valgrind's Memcheck in CI, on x86-64 and AArch64
+//! (`docs/constant-time.md`).
+//!
 //! With the feature `zeroize`, the constant-time multiplications wipe the recoded digits of the
 //! scalars, their tables of multiples of the points and the entries they select before they
-//! return. Without the feature `constant-time`, [`PrimeGroup::multi_scalar_mul`] is [`PrimeGroup::multi_scalar_mul_vartime`],
-//! which copies the scalars into heap buffers that it does not wipe: `sum_of_products_vartime`
-//! copies the pairs of scalars and points and the signed digits of the scalars, and `group::Wnaf`
-//! (a single term) the wNAF form of the scalar. Heap memory may then keep values derived from
-//! secret scalars after a proof.
+//! return. Without the feature `constant-time`, the computations on secrets may run in variable
+//! time and the crate claims nothing about timing attacks: [`PrimeGroup::mul_ct`] is a
+//! variable-time wNAF (`group::Wnaf`) and [`PrimeGroup::multi_scalar_mul`] is
+//! [`PrimeGroup::multi_scalar_mul_vartime`]. These copy the scalars into heap buffers that they
+//! do not wipe, even with `zeroize`: `group::Wnaf` keeps the wNAF form of the scalar, and
+//! `sum_of_products_vartime` the pairs of scalars and points and the signed digits of the scalars.
+//! Heap memory may then keep values derived from secret scalars after a proof.
 //!
 //! # Encodings
 //!
@@ -204,6 +215,10 @@ pub trait PrimeGroup: group::Group<Scalar: ScalarField> + Zeroize {
     /// and `G_2` take the regular Straus method of one term with Arm's DIT set (module docs),
     /// and without the feature `constant-time` a variable-time wNAF, as
     /// [`Self::multi_scalar_mul`] does.
+    ///
+    /// `self` must be in the prime-order subgroup ([`Self::is_valid`]): for a point outside it
+    /// the regular Straus method returns `k · P − p · P` for an even `k`, a wrong result that
+    /// gives away the parity of `k` (module docs).
     fn mul_ct(&self, scalar: &Self::Scalar) -> Self {
         *self * scalar
     }
@@ -216,6 +231,7 @@ pub trait PrimeGroup: group::Group<Scalar: ScalarField> + Zeroize {
     /// [`Self::multi_scalar_mul_vartime`] instead, faster and in variable time.
     ///
     /// `points` and `scalars` have one entry per term (a debug assertion checks the lengths).
+    /// The points must be in the prime-order subgroup, as for [`Self::mul_ct`].
     fn multi_scalar_mul(points: &[Self], scalars: &[Self::Scalar]) -> Self {
         debug_assert_eq!(points.len(), scalars.len());
         points
@@ -428,8 +444,8 @@ where
 /// one term, and [`PrimeGroup::multi_scalar_mul`] with the feature `constant-time` the general
 /// case.
 ///
-/// Every digit is odd, never zero, so no table entry is the identity and the identity never
-/// enters an addition for points of order `p`: the arithmetic of `bls12_381_plus` takes a time
+/// Every digit is odd, never zero, so for points of order `p` no table entry is the identity
+/// (the accumulator still may be, when terms cancel): the arithmetic of `bls12_381_plus` takes a time
 /// that depends on such operands on Apple silicon when Arm's DIT is not set, which
 /// `benches/dudect.rs` measured on the library's own `sum_of_products`, a Straus method whose
 /// zero digits select the identity (`docs/constant-time.md`). Each point has a table of its odd
@@ -938,6 +954,7 @@ mod tests {
                 assert_eq!(regular_straus_w::<G, 4>(&points, &scalars), sum);
                 assert_eq!(regular_straus_w::<G, 5>(&points, &scalars), sum);
                 assert_eq!(regular_straus_w::<G, 6>(&points, &scalars), sum);
+                assert_eq!(regular_straus_w::<G, 7>(&points, &scalars), sum);
             }
         }
         let mut rng = StdRng::seed_from_u64(13);

@@ -351,9 +351,10 @@ and one source could count as several. The verifiers also impose what the algebr
   `Copy` and temporaries may remain on the stack. The constant-time scalar multiplications
   (`PrimeGroup::mul_ct` and `PrimeGroup::multi_scalar_mul`, the crate's regular Straus method)
   wipe the recoded digits of the scalars (masks, keys), their tables and the entries they select
-  before they return (feature `zeroize`). Without the feature `constant-time`, they are the
-  variable-time multiplication, which copies the scalars, their signed digits and, for a single term, their
-  wNAF form into heap buffers that it does not wipe.
+  before they return (feature `zeroize`). Without the feature `constant-time`, they are
+  variable-time multiplications that copy the scalars into heap buffers they do not wipe, even
+  with `zeroize`: the wNAF form of a single product's scalar, and for a sum the pairs of scalars
+  and points and their signed digits.
 * **One helper key.** The verifiers take one `hvk`; rotation, threshold issuance, revocation and
   expiry are not implemented.
 * **`parallel`** verifies the attestations of a request in parallel (`evaluate_request`, in
