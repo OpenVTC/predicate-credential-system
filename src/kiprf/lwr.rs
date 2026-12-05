@@ -87,11 +87,6 @@ pub struct LWR;
 pub struct TagMatrix(Vec<u32>);
 
 impl TagMatrix {
-    /// $`m`$, the number of rows.
-    pub const ROWS: usize = M;
-    /// $`n`$, the number of columns.
-    pub const COLUMNS: usize = D;
-
     /// From the $`m \cdot n`$ entries in row-major order.
     ///
     /// # Errors
