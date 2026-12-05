@@ -514,7 +514,7 @@ impl BBSSigningKey<Bls12_381> {
     /// The verification key `X̃ = g̃^x` (IETF `SkToPk`, with `BP_2 = g̃`).
     #[must_use]
     pub fn verification_key(&self) -> BBSVerificationKey<Bls12_381> {
-        BBSVerificationKey(G2Projective::GENERATOR * self.0)
+        BBSVerificationKey(G2Projective::GENERATOR.mul_ct(&self.0))
     }
 }
 

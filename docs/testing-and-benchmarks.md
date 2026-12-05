@@ -222,10 +222,14 @@ profile, so no UOV test is ignored.
   and a lost race) at the UOV backend.
 * `tests/ct_valgrind.rs` (no test harness): the constant-time check under Valgrind's Memcheck,
   with every secret undefined (`docs/constant-time.md`, "The UOV instantiation under Valgrind"),
-  of the protocol in each of the four variants (`CT_VALGRIND_VARIANTS=fast,small` selects some)
-  and of four refusals. `cargo test` runs it natively, where it checks nothing. On x86-64 Linux:
+  of the pairing-based multiplications by secrets and a pairing of secret points (variants
+  `curve` and `pairing`), and of the protocol in each of the four UOV variants and of four
+  refusals (`CT_VALGRIND_VARIANTS=curve,fast` selects some). `cargo test` runs it natively, where
+  it checks nothing. On x86-64 or AArch64 Linux:
   `cargo test --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run`,
-  then `valgrind --error-exitcode=1 --track-origins=yes` on the binary that cargo names (about
+  then `valgrind --error-exitcode=1 --track-origins=yes --suppressions=tests/ct_valgrind.supp`
+  on the binary that cargo names (the file suppresses two branches of `bls12_381_plus` on
+  inverses of nonzero values, `docs/constant-time.md`) (about
   6 minutes on one core of an AMD EPYC, the CI job `ct-valgrind`). It requires the feature
   `constant-time` (on by default), which the command names anyway.
 * The crates of the UOV instantiation have their own suites in their repositories: the 900
@@ -278,8 +282,8 @@ cargo test -p predicate-credential-system --locked --release --features lattice-
 cargo test -p predicate-credential-system --locked --release --features lattice-plain --lib proofs_are_in_the_mode_of_the_build
 ```
 
-The jobs `ct-valgrind` and `ct-valgrind-lattice` run `tests/ct_valgrind.rs` under Valgrind (the
-section above).
+The jobs `ct-valgrind` and `ct-valgrind-lattice` run `tests/ct_valgrind.rs` under Valgrind on
+x86-64, and `ct-valgrind-arm64` its variants `curve` and `pairing` on AArch64 (the section above).
 
 ## Benchmarks
 

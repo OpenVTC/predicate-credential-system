@@ -166,7 +166,10 @@ jobs:
   # and every memory address that depends on them in the x86-64 release binary as built here
   # (with the SSSE3 and PCLMULQDQ paths where the runner has them, as every current one does),
   # but for the decisions that the code reveals on purpose and marks public. The protocol runs
-  # with each of the four variants, and refuses three invalid inputs (tests/ct_valgrind.rs).
+  # with each of the four variants, and refuses three invalid inputs (tests/ct_valgrind.rs). The
+  # variants `curve` and `pairing` check the pairing-based multiplications by secrets (the regular
+  # Straus method) and a pairing of secret points, with two benign branches of bls12_381_plus
+  # suppressed (tests/ct_valgrind.supp).
   ct-valgrind:
     name: Constant time (UOV)
     runs-on: ubuntu-latest
@@ -187,7 +190,33 @@ jobs:
           bin=$(cargo test -p predicate-credential-system --locked --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run \
             --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "ct_valgrind") | .executable')
-          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 --suppressions=tests/ct_valgrind.supp "$bin"
+
+  # The same check of the pairing-based code on AArch64 (the variants `curve` and `pairing`, with
+  # the UOV primitives that every run starts with): LLVM has turned masks into branches in generic
+  # AArch64 builds that the x86-64 ones did not show (Jali's scalar NTT, ntru-trapdoor's NTRUSolve).
+  ct-valgrind-arm64:
+    name: Constant time (curve, arm64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CT_VALGRIND_VARIANTS: curve,pairing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind jq
+      - run: cargo test -p predicate-credential-system --locked --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run
+      - name: valgrind --tool=memcheck
+        run: |
+          bin=$(cargo test -p predicate-credential-system --locked --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ct_valgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 --suppressions=tests/ct_valgrind.supp "$bin"
 
   # The same check of the lattice instantiation (the variant `lattice`): with the features
   # `ctgrind` of Jali and `ntru-trapdoor`, which mark public what their protocols reveal by
@@ -214,4 +243,4 @@ jobs:
           bin=$(cargo test -p predicate-credential-system --locked --release --features lattice,constant-time,ctgrind --test ct_valgrind --no-run \
             --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "ct_valgrind") | .executable')
-          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 --suppressions=tests/ct_valgrind.supp "$bin"

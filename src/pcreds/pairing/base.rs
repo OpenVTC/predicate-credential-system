@@ -353,9 +353,9 @@ impl<E: Pairing> Base<E> for PS {
         let x = E::Scalar::uniform(rng);
         let mut y: E::Scalar = nonzero_scalar(rng);
         let vk = PSVerificationKey {
-            x2: E::G2::generator() * x,
-            y2: E::G2::generator() * y,
-            y1: E::G1::generator() * y,
+            x2: E::G2::generator().mul_ct(&x),
+            y2: E::G2::generator().mul_ct(&y),
+            y1: E::G1::generator().mul_ct(&y),
         };
         y.zeroize();
         (vk, PSSigningKey { x })
@@ -372,7 +372,7 @@ impl<E: Pairing> Base<E> for PS {
     }
 
     fn key_pair_matches((): &(), vk: &PSVerificationKey<E>, sk: &PSSigningKey<E>) -> bool {
-        vk.x2 == E::G2::generator() * sk.x
+        vk.x2 == E::G2::generator().mul_ct(&sk.x)
     }
 
     fn prepare_issue(
@@ -401,7 +401,7 @@ impl<E: Pairing> Base<E> for PS {
         // σ_2 = (g_1^x C)^u = g_1^{xu} C^u in one constant-time multi-scalar multiplication
         let mut scalars = [sk.x * u, u];
         let pre = PSPair {
-            s1: E::G1::generator() * u,
+            s1: E::G1::generator().mul_ct(&u),
             s2: E::G1::multi_scalar_mul(&[E::G1::generator(), request.0], &scalars),
         };
         u.zeroize();
@@ -423,7 +423,7 @@ impl<E: Pairing> Base<E> for PS {
         }
         Some(PSPair {
             s1: pre.s1,
-            s2: pre.s2 - pre.s1 * tau,
+            s2: pre.s2 - pre.s1.mul_ct(tau),
         })
     }
 
@@ -431,7 +431,7 @@ impl<E: Pairing> Base<E> for PS {
         is_valid(cred)
             && !is_identity(&cred.s1)
             && pairing_product_is_identity::<E>(&[
-                (cred.s1, vk.x2 + vk.y2 * usk),
+                (cred.s1, vk.x2 + vk.y2.mul_ct(usk)),
                 (-cred.s2, E::G2::generator()),
             ])
     }
@@ -448,7 +448,7 @@ impl<E: Pairing> Base<E> for PS {
         // σ'_2 = (σ_2 σ_1^t)^r = σ_2^r σ_1^{tr} in one constant-time multi-scalar multiplication
         let mut scalars = [r, t.0 * r];
         let show = PSPair {
-            s1: cred.s1 * r,
+            s1: cred.s1.mul_ct(&r),
             s2: E::G1::multi_scalar_mul(&[cred.s2, cred.s1], &scalars),
         };
         r.zeroize();
@@ -703,7 +703,10 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         rng: &mut R,
     ) -> (BBSVerificationKey<E>, BBSSigningKey<E>) {
         let x = E::Scalar::uniform(rng);
-        (BBSVerificationKey(E::G2::generator() * x), BBSSigningKey(x))
+        (
+            BBSVerificationKey(E::G2::generator().mul_ct(&x)),
+            BBSSigningKey(x),
+        )
     }
 
     fn admissible_key(_pp: &BBSParams<E>, vk: &BBSVerificationKey<E>) -> bool {
@@ -715,7 +718,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         vk: &BBSVerificationKey<E>,
         sk: &BBSSigningKey<E>,
     ) -> bool {
-        vk.0 == E::G2::generator() * sk.0
+        vk.0 == E::G2::generator().mul_ct(&sk.0)
     }
 
     fn prepare_issue(
@@ -741,7 +744,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
             let e = E::Scalar::uniform(rng);
             // a constant-time inversion, which fails only for e = −x, with probability 1/p
             if let Some(mut inverse) = Option::<E::Scalar>::from((sk.0 + e).invert()) {
-                let a = request.0 * inverse;
+                let a = request.0.mul_ct(&inverse);
                 // With the public e, 1/(x+e) gives away x.
                 inverse.zeroize();
                 return Some(BBSPreCredential { a, e });
@@ -775,7 +778,7 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
             && !is_identity(&cred.a)
             && !is_identity(&b)
             && pairing_product_is_identity::<E>(&[
-                (cred.a, vk.0 + E::G2::generator() * cred.e),
+                (cred.a, vk.0 + E::G2::generator().mul_ct(&cred.e)),
                 (-b, E::G2::generator()),
             ])
     }
@@ -796,7 +799,9 @@ impl<E: Pairing, H: HashToGroup<E::G1> + 'static> Base<E> for BBS<H> {
         let mut scalars = [omega.r2, *usk * omega.r2, cred.rho * omega.r2];
         let d = E::G1::multi_scalar_mul(&[pp.h0, pp.hu, pp.hr], &scalars);
         scalars.zeroize();
-        let a_bar = cred.a * (omega.r1 * omega.r2);
+        let mut r1r2 = omega.r1 * omega.r2;
+        let a_bar = cred.a.mul_ct(&r1r2);
+        r1r2.zeroize();
         let mut scalars = [omega.r1, -cred.e];
         let b_bar = E::G1::multi_scalar_mul(&[d, a_bar], &scalars);
         scalars.zeroize();
