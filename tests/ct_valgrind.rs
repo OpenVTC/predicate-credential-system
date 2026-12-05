@@ -4,15 +4,24 @@
 //! parties are made public as they are sent ([`publish`]). Memcheck then reports each branch and
 //! each memory address that depends on a secret, but for the decisions that the code reveals on
 //! purpose, which it marks public itself (a singular system, the verdict of a check, a
-//! Fiat–Shamir challenge, a public key, the refusal of an invalid input). On x86-64 Linux:
+//! Fiat–Shamir challenge, a public key, the refusal of an invalid input). On x86-64 or AArch64
+//! Linux:
 //!
 //! ```text
 //! cargo test --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run
-//! valgrind --error-exitcode=1 --track-origins=yes <the binary that cargo names>
+//! valgrind --error-exitcode=1 --track-origins=yes --suppressions=tests/ct_valgrind.supp <the binary that cargo names>
 //! ```
 //!
-//! The protocol runs once per variant: `fast`, `small`, `fast-deg2` and `small-deg2`, all four
-//! unless `CT_VALGRIND_VARIANTS` names some of them (comma-separated). Each run also refuses a
+//! The variant `curve` checks the pairing-based multiplications by secrets, the crate's regular
+//! Straus method (`PrimeGroup::mul_ct` and `PrimeGroup::multi_scalar_mul`) in `G_1` and `G_2`
+//! with secret scalars and a secret point, and the variant `pairing` a pairing of a secret `G_1`
+//! and a secret `G_2` point, as the holder's check of its credential computes one. The pairing
+//! meets two branches of `bls12_381_plus` on values derived from secrets that cannot go the other
+//! way, the unwrap of an inverse whose input is never zero (in `batch_normalize` and in the final
+//! exponentiation), which `tests/ct_valgrind.supp` suppresses and nothing else.
+//!
+//! The protocol runs once per variant: `fast`, `small`, `fast-deg2` and `small-deg2`. All six
+//! variants run unless `CT_VALGRIND_VARIANTS` names some of them (comma-separated). Each run also refuses a
 //! tampered pre-credential, a tampered credential, and a proof with the credential of another
 //! user. The newcomer keeps the pre-credential it receives secret ([`keep_secret`]), since the
 //! credential holds it, so that its proofs are checked with it secret. Without the feature
@@ -139,9 +148,11 @@ fn main() {
     assert!(tag.is_some());
 
     let names = std::env::var("CT_VALGRIND_VARIANTS")
-        .unwrap_or_else(|_| "fast,small,fast-deg2,small-deg2".into());
+        .unwrap_or_else(|_| "curve,pairing,fast,small,fast-deg2,small-deg2".into());
     for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         match name {
+            "curve" => curve(&mut rng),
+            "pairing" => pairing(&mut rng),
             "fast" => protocol::<UovBackend<Fast>>(name, &mut rng),
             "small" => protocol::<UovBackend<Small>>(name, &mut rng),
             "fast-deg2" => protocol::<UovBackend<FastDegree2>>(name, &mut rng),
@@ -150,12 +161,93 @@ fn main() {
             "lattice" => protocol::<predicate_credential_system::pcreds::lattice::LatticeBackend>(
                 name, &mut rng,
             ),
-            other => {
-                panic!("unknown variant {other:?}: fast, small, fast-deg2, small-deg2 or lattice")
-            }
+            other => panic!(
+                "unknown variant {other:?}: curve, pairing, fast, small, fast-deg2, small-deg2 or lattice"
+            ),
         }
     }
     eprintln!("ct_valgrind: done");
+}
+
+/// A scalar of 64 secret bytes, reduced in constant time.
+fn secret_scalar(rng: &mut SecretRng) -> predicate_credential_system::curve::Scalar {
+    let mut wide = [0u8; 64];
+    rng.fill_bytes(&mut wide);
+    predicate_credential_system::curve::Scalar::from_bytes_wide(&wide)
+}
+
+/// `s` made public: its canonical bytes marked public, decoded.
+fn declassify_scalar(
+    s: &predicate_credential_system::curve::Scalar,
+) -> predicate_credential_system::curve::Scalar {
+    use ff::PrimeField as _;
+    let mut repr = s.to_repr();
+    public(repr.as_mut());
+    Option::from(predicate_credential_system::curve::Scalar::from_repr(repr)).expect("scalar")
+}
+
+/// `x` made public: its encoding marked public, decoded.
+fn declassify<G: predicate_credential_system::curve::PrimeGroup>(x: &G) -> G {
+    let mut bytes = Vec::new();
+    x.write_encoded(&mut bytes);
+    public(&mut bytes[..]);
+    G::read_encoded(&bytes).expect("decoding")
+}
+
+/// The pairing-based multiplications by secrets (variant `curve`): the crate's regular Straus
+/// method, `PrimeGroup::mul_ct` and `PrimeGroup::multi_scalar_mul`, in `G_1` and `G_2`, with
+/// secret scalars and a secret point. The results are made public and compared with the
+/// library's `*` on public copies of the scalars.
+fn curve(rng: &mut SecretRng) {
+    use predicate_credential_system::curve::{G1Projective, G2Projective, PrimeGroup, Scalar};
+
+    eprintln!("ct_valgrind: the pairing-based multiplications by secrets");
+    let k: Vec<Scalar> = (0..4).map(|_| secret_scalar(rng)).collect();
+    let g1 = G1Projective::GENERATOR;
+    let g2 = G2Projective::GENERATOR;
+    let points: Vec<G1Projective> = (8..12u64).map(|i| g1 * Scalar::from(i)).collect();
+
+    let a = step("curve: G_1 mul_ct, a secret scalar", || g1.mul_ct(&k[0]));
+    let b = step("curve: G_1 mul_ct, a secret point and scalar", || {
+        a.mul_ct(&k[1])
+    });
+    let c = step("curve: G_1 multi_scalar_mul, 4 secret scalars", || {
+        G1Projective::multi_scalar_mul(&points, &k)
+    });
+    let d = step("curve: G_2 mul_ct, a secret scalar", || g2.mul_ct(&k[2]));
+    let e = step(
+        "curve: G_2 multi_scalar_mul, a secret point among 2 terms",
+        || G2Projective::multi_scalar_mul(&[g2, d], &k[..2]),
+    );
+
+    let k: Vec<Scalar> = k.iter().map(declassify_scalar).collect();
+    assert!(declassify(&a) == g1 * k[0]);
+    assert!(declassify(&b) == g1 * (k[0] * k[1]));
+    let sum: G1Projective = points.iter().zip(&k).map(|(p, s)| *p * s).sum();
+    assert!(declassify(&c) == sum);
+    assert!(declassify(&d) == g2 * k[2]);
+    assert!(declassify(&e) == g2 * (k[0] + k[2] * k[1]));
+}
+
+/// A pairing of a secret `G_1` and a secret `G_2` point (variant `pairing`), as the holder's
+/// check of its credential computes one.
+fn pairing(rng: &mut SecretRng) {
+    use predicate_credential_system::curve::{
+        Bls12_381, G1Projective, G2Projective, Pairing, PrimeGroup,
+    };
+
+    eprintln!("ct_valgrind: a pairing of secret points");
+    let k1 = secret_scalar(rng);
+    let k2 = secret_scalar(rng);
+    let p = G1Projective::GENERATOR.mul_ct(&k1);
+    let q = G2Projective::GENERATOR.mul_ct(&k2);
+    let gt = step("pairing: a secret G_1 and a secret G_2 point", || {
+        Bls12_381::multi_pairing(&[(p, q)])
+    });
+    let (k1, k2) = (declassify_scalar(&k1), declassify_scalar(&k2));
+    let expected =
+        Bls12_381::multi_pairing(&[(G1Projective::GENERATOR, G2Projective::GENERATOR)]) * (k1 * k2);
+    assert!(declassify(&gt) == expected);
 }
 
 /// The protocol with the UOV backend: two users, an attestation, a credential with it, a

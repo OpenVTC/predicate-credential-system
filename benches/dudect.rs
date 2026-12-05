@@ -12,8 +12,10 @@
 //! The targets, in three groups:
 //!
 //! * **curve**: the primitives of `bls12_381_plus` (module `curve`) that the crate calls with
-//!   secrets: scalar multiplication in `G_1` and `G_2`, the multi-scalar multiplication
-//!   `PrimeGroup::multi_scalar_mul` (two and four terms in `G_1`, two in `G_2`), inversion and
+//!   secrets: scalar multiplication in `G_1` and `G_2` (the library's `*` and the crate's
+//!   `PrimeGroup::mul_ct`, the regular Straus method, which the crate uses for secrets), the
+//!   multi-scalar multiplication `PrimeGroup::multi_scalar_mul` (two and four terms in `G_1`, two
+//!   in `G_2`, with fixed sparse, fixed dense and random scalars), inversion and
 //!   multiplication of scalars, and a pairing with a secret `G_1` input. Before the crate moved
 //!   from arkworks to `bls12_381_plus`, this group also measured arkworks' primitives, which leak
 //!   (`docs/constant-time.md`).
@@ -420,6 +422,27 @@ fn curve() {
     screen("G2 scalar multiplication", 3_000, 1, pick, |k| {
         let _ = black_box(g2 * *k);
     });
+    // the crate's own multiplication by a secret scalar (`PrimeGroup::mul_ct`, the regular Straus
+    // method of one term): the sparse scalar against random ones, whose recodings both have odd
+    // nonzero digits only
+    screen(
+        "G1 regular Straus multiplication (mul_ct)",
+        10_000,
+        2,
+        pick,
+        |k| {
+            let _ = black_box(g1.mul_ct(k));
+        },
+    );
+    screen(
+        "G2 regular Straus multiplication (mul_ct)",
+        3_000,
+        1,
+        pick,
+        |k| {
+            let _ = black_box(g2.mul_ct(k));
+        },
+    );
     // the multi-scalar multiplication of the crate (`sum_of_products` of `bls12_381_plus`), on
     // public points: fixed sparse scalars, one nonzero signed digit each, which a variable-time
     // Straus method would almost entirely skip, against random ones
@@ -456,6 +479,67 @@ fn curve() {
         3_000,
         1,
         picks(2),
+        |k| {
+            let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
+        },
+    );
+    // Two fixed classes, to tell a dependence on the values from the processor's history effect
+    // (both classes repeat their values): the sparse scalars, whose digits are almost all zero
+    // and select the identity, against fixed dense ones (a fixed uniform scalar per term, with
+    // nonzero digits), and the dense ones against random scalars.
+    let dense: Vec<Fr> = (0..4).map(|_| Fr::uniform(&mut rng)).collect();
+    let sparse_or_dense = |n: usize| {
+        let dense = dense.clone();
+        move |class: usize, _: &mut StdRng| -> Vec<Fr> {
+            if class == 0 {
+                vec![fixed; n]
+            } else {
+                dense[..n].to_vec()
+            }
+        }
+    };
+    let dense_or_random = |n: usize| {
+        let dense = dense.clone();
+        move |class: usize, rng: &mut StdRng| -> Vec<Fr> {
+            if class == 0 {
+                dense[..n].to_vec()
+            } else {
+                (0..n).map(|_| Fr::uniform(rng)).collect()
+            }
+        }
+    };
+    screen(
+        "G1 multi-scalar multiplication, 4 terms, sparse vs dense",
+        10_000,
+        1,
+        sparse_or_dense(4),
+        |k| {
+            let _ = black_box(G1::multi_scalar_mul(&points1, k));
+        },
+    );
+    screen(
+        "G1 multi-scalar multiplication, 4 terms, dense vs random",
+        10_000,
+        1,
+        dense_or_random(4),
+        |k| {
+            let _ = black_box(G1::multi_scalar_mul(&points1, k));
+        },
+    );
+    screen(
+        "G2 multi-scalar multiplication, 2 terms, sparse vs dense",
+        3_000,
+        1,
+        sparse_or_dense(2),
+        |k| {
+            let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
+        },
+    );
+    screen(
+        "G2 multi-scalar multiplication, 2 terms, dense vs random",
+        3_000,
+        1,
+        dense_or_random(2),
         |k| {
             let _ = black_box(G2Projective::multi_scalar_mul(&points2, k));
         },

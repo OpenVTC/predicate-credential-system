@@ -20,9 +20,10 @@ cargo bench --bench dudect                                # every target, about 
 cargo bench --bench dudect --features lattice,uov         # with the lattice and UOV targets
 cargo bench --bench dudect --features uov -- "GF(2^8)"    # the field arithmetic of uov
 DUDECT_DIT=1 cargo bench --bench dudect --features uov -- "GF(2^8)"   # the same with Arm's DIT set
-# x86-64 Linux: the UOV instantiation under Valgrind's Memcheck, every secret undefined
+# x86-64 or AArch64 Linux: the pairing-based multiplications and the UOV instantiation under
+# Valgrind's Memcheck, every secret undefined
 cargo test --release --features uov,constant-time,ctgrind --test ct_valgrind --no-run
-valgrind --error-exitcode=1 --track-origins=yes <the binary that cargo names>
+valgrind --error-exitcode=1 --track-origins=yes --suppressions=tests/ct_valgrind.supp <the binary that cargo names>
 DUDECT_SCALE=10 cargo bench --bench dudect -- vSIS        # one group, 10x longer
 ```
 
@@ -187,10 +188,91 @@ the wiping. They do not grow with the number of measurements as a steady depende
 DIT removed them in these runs. Two explanations fit: a dependence on the values (the fixed
 class's sparse scalars select the identity, whose `X` and `Z` coordinates are zero, in most
 additions), or the processor's history effect described under the method (the fixed class
-repeats its values). A screening with two fixed classes would tell them apart. Not resolved, and
-the pairing-based code does not set DIT.
+repeats its values). A screening with two fixed classes would tell them apart; the next section
+does, and resolves it.
+
+## The regular Straus method (`PrimeGroup::mul_ct`, `PrimeGroup::multi_scalar_mul`)
+
+After 0.2.0 the crate no longer uses `bls12_381_plus`'s scalar multiplications on secrets. A
+product `x·P` (`PrimeGroup::mul_ct`) and a sum of products `Σ x_i·P_i`
+(`PrimeGroup::multi_scalar_mul`) with a secret scalar or point both take the crate's Straus method
+on the regular (Joye–Tunstall) recoding of the scalars (`regular_straus`, module `curve`):
+
+- each scalar `k` is replaced by `p − k` if it is even, and its point negated, with constant-time
+  selections (zero becomes `p`), so it is odd; it is then recoded into 51 signed odd digits in
+  `[−31, 31]` (windows of 5 bits), none of them zero;
+- each point gets a table of its odd multiples `P, 3P, …, 31P`, every entry of which is read with
+  a constant-time selection at every digit, and the entry is negated with a constant-time
+  selection;
+- the accumulator starts from the top digits and takes 5 doublings and one addition per term and
+  digit. No digit is zero, so no table entry is the identity, whose `X` and `Z` coordinates are
+  zero (the accumulator still may be, when terms cancel).
+- the points must be in the prime-order subgroup: for an even scalar the method computes
+  `(p − k) · (−P)`, which is `k · P` only when `p · P` is the identity. BLS12-381's curves have
+  cofactors, so they hold other points. Every point that the crate multiplies by a secret is a
+  generator, a hash to the curve, a combination of such points or a received point that passed
+  the subgroup check (decoding, `PrimeGroup::is_valid`, `admissible_key`). For a point outside
+  the subgroup the result of an even scalar is off by `p · P`, which gives away its parity.
+
+With the feature `constant-time`, these multiplications and `multi_pairing` run with Arm's DIT
+set (side-channel-toolkit's guard). With `zeroize`, the digits, the tables and the selected entry
+are wiped before they return. The results are the group's `*` and sum of products, at every
+window width from 2 to 7 and with the identity, equal points, `0` and `±1` among the inputs (unit
+tests in module `curve`), so no output of the crate changes. Without the feature
+`constant-time`, both are the library's variable-time wNAF and multi-scalar multiplication.
+
+Why. A screening with two fixed classes (`benches/dudect.rs`: sparse scalars `2^254` against
+dense ones, and dense against random) separates a dependence on the values from the processor's
+history effect: only the first pair differs in value structure. On an Apple M5 Max
+(2026-12-02, rustc 1.100.1, `DUDECT_SCALE=2`, load average 3 to 9), the library's
+`sum_of_products` flagged sparse against dense (|t| up to 29.6) and passed dense against random,
+so its time depends on the values: its zero digits select the identity. A first fixed-window
+`mul_ct` with unsigned digits and the identity at digit 0 flagged the same way in `G_1` (|t| 6.1
+to 7.4), and signed odd digits removed that flag. The regular Straus method (max |t|, above 4.5 is
+a leak):
+
+| target | no DIT, run 1 | run 2 | run 3 | DIT set by the code, runs 1–3 |
+|---|---:|---:|---:|---:|
+| `G_1` sum of 4 terms, sparse vs dense | 4.30 | 4.97 | 5.23 | 1.12 / 1.50 / 1.91 |
+| `G_1` sum of 4 terms, dense vs random | 1.77 | 2.06 | 2.11 | 1.31 / 1.40 / 1.55 |
+| `G_2` sum of 2 terms, sparse vs dense | 2.16 | 1.07 | 1.51 | 0.98 / 1.13 / 2.01 |
+| `G_2` sum of 2 terms, dense vs random | 1.42 | 1.39 | 1.19 | 0.89 / 1.82 / 2.05 |
+
+Without DIT the sum of four terms in `G_1` stays at the threshold. The control, the library's
+unchanged double-and-add-always `G_1` `*`, which has no table and no zero digit, flagged 17 to 33
+in the same runs without DIT, so the residue is the processor's, not the method's: the Apple M
+series' data memory-dependent prefetcher (GoFetch, 2024) and load-value predictor (FLOP, 2025)
+react to the values in memory, and the GoFetch authors observed that DIT turns the prefetcher off
+on the M3 (not on the M1 and M2, and they report nothing on later chips). With DIT set by the code itself, every pairing-based target of
+`benches/dudect.rs` passed three runs (max |t| 3.18), the protocol targets included (max 2.54).
+These are observations of the researchers and of this screening, not guarantees from Apple.
+
+Cost. Windows of 2 to 6 bits were measured; 5 is the fastest. A single multiplication takes 0.56
+to 0.58 times the time of the library's `*` (`G_1` and `G_2`), and a sum about 0.95 times that of
+`sum_of_products`. In `benches/pcreds.rs` against `main` (the median of three rounds), a proof
+takes 0.84 to 0.87 times its time, an attestation about 0.85, `request` 0.88 to 0.92, a tag's
+evaluation 0.59 to 0.75, `BlindIssue` 0.68 to 0.78 and `Unblind` 0.84 to 0.91; verification,
+which takes the variable-time path and DIT around the pairings only, is unchanged (1.00).
+
+Memcheck. `tests/ct_valgrind.rs` runs these multiplications with secret scalars and a secret
+point (variant `curve`: `mul_ct` in `G_1` and `G_2`, a sum of four terms in `G_1` and one of two
+terms in `G_2` with a secret point among them) and a pairing of a secret `G_1` and a secret
+`G_2` point (variant `pairing`) under Valgrind's Memcheck. On x86-64 (an AMD EPYC, rustc
+1.100.0, 2026-12-04) `curve` reports nothing. `pairing` reports two branches of
+`bls12_381_plus`, each the `CtOption::unwrap` of an inverse: in `G1Projective::batch_normalize`,
+of the product of the z-coordinates of the points that are not the identity, and in the final
+exponentiation, of the Miller loop result. Neither input is ever zero, so the branches always go
+the same way and reveal nothing. `tests/ct_valgrind.supp` suppresses these two frames and
+nothing else, and with it the pairing reports nothing. CI runs both variants on x86-64 (job
+`ct-valgrind`) and on AArch64 (job `ct-valgrind-arm64`).
 
 ## The features `constant-time` and `zeroize`
+
+With `constant-time` the computations on secrets run in constant time, as far as the checks of
+this document go. Without it they may run in variable time and the crate claims nothing about
+timing attacks: what remains is the security of the paper's proofs and, with `zeroize`, the
+wiping of secrets. Where this section says that some code stays the same either way, it
+describes the code, not a guarantee.
 
 `zeroize` and `constant-time` are both on by default in the PCS (README, "Constant time"). The
 crates of the UOV instantiation, quadric-uov (`uov`) and voleith, have both features too, with
@@ -205,16 +287,15 @@ the UOV instantiation with `constant-time` on and with both off. The releases of
 each (`jali?/constant-time`, `ntru-trapdoor?/constant-time`, and the same for `zeroize` and for
 `ctgrind`), with their default features off and Jali's `simd` on.
 
-In the pairing-based code, `constant-time` selects the constant-time multi-scalar multiplication
-for the sums with secret scalars (`PrimeGroup::multi_scalar_mul`). Without it they take the
-variable-time one, as the verifiers' public sums do. That one leaves copies of the scalars on
-the heap, where the constant-time one wipes the signed digits it derives from them. The single
-multiplications of `bls12_381_plus`, the inversions and the comparisons stay constant time
-either way. In the lattice instantiation it sets Arm's DIT around `Σ-vSIS` (key generation,
-`PrepareIssue`, `BlindIssue`, `Unblind`, `Verify`), the evaluation of `Tag_LWR` and the calling
-thread's part of every Jali proof (side-channel-toolkit's `dit`). The masked reductions and the
-comparisons in constant time of that code cost nothing and stay (the section "The lattice
-instantiation").
+In the pairing-based code, `constant-time` selects the crate's regular Straus method for the
+products and sums with secret scalars (`PrimeGroup::mul_ct` and `PrimeGroup::multi_scalar_mul`)
+and sets Arm's DIT around them and around the pairing. Without it they take the variable-time
+ones, a wNAF and the library's variable-time sum, as the verifiers' public sums do, which leave
+copies of the scalars on the heap, where the constant-time ones wipe what they derive from them.
+In the lattice instantiation it sets Arm's DIT around `Σ-vSIS` (key generation, `PrepareIssue`,
+`BlindIssue`, `Unblind`, `Verify`), the evaluation of `Tag_LWR` and the calling thread's part of
+every Jali proof (side-channel-toolkit's `dit`). The masked reductions and the comparisons in
+constant time of that code cost nothing and stay (the section "The lattice instantiation").
 
 In the UOV instantiation, `constant-time` holds the measures that cost time: Arm's DIT in the
 guards of side-channel-toolkit's `dit`, the masked search for a pivot in the Gaussian elimination of signing, the comparison of two UOV
@@ -585,8 +666,8 @@ sample of `ScalarField::uniform`).
 - **Speed.** A single scalar multiplication of `bls12_381_plus` is double-and-add-always, without
   the GLV endomorphism: measured on its own, a constant-time `G_1` multiplication costs about 3.1
   times arkworks' variable-time one, a `G_2` multiplication 1.8 times, an inversion 3.7 times and
-  a pairing 1.1 times. Its multi-scalar multiplication `sum_of_products`, which the crate uses for
-  every sum of two products or more, is on par with arkworks' variable-time one (0.93 to 1.11
+  a pairing 1.1 times. Its multi-scalar multiplication `sum_of_products`, which the crate used
+  for every sum of two products or more until the regular Straus method replaced both (above), is on par with arkworks' variable-time one (0.93 to 1.11
   times for two to six terms in `G_1`) and 2.5 to 3.8 times faster than one multiplication per
   term. In the protocol benchmark (`benches/pcreds.rs`, with arkworks, the port with one
   multiplication per term and the code with the multi-scalar multiplication interleaved in one
@@ -595,19 +676,21 @@ sample of `ScalarField::uniform`).
   multiplication per term: an attestation 1.5 to 1.6 times, the recipient's check 1.3 to 1.5
   times, the helper's check of a request 1.2 to 1.4 times, a membership proof and its check 1.3
   to 1.4 times, unblinding 1.3 to 1.6 times, `request` 1.9 to 2.3 times and `BlindIssue` 1.9 to
-  2.7 times. What remains is mostly single multiplications with a secret scalar, which
-  `sum_of_products` hands to the double-and-add: the tags' evaluation and the clauses of their
+  2.7 times. What remained was mostly single multiplications with a secret scalar, which
+  `sum_of_products` handed to the double-and-add, and which `mul_ct` now takes 0.56 to 0.58 times
+  as long: the tags' evaluation and the clauses of their
   proofs, `g_1·u` in the `BlindIssue` of `Σ-PS`, the multiplication by `1/(x + e)` in that of
   `Σ-BBS`, the first component of a show, and the prover's check of its witness
   (`is_satisfied_by`), which evaluates each relation once more before every proof.
 - **Verification** recomputes the commitments of the proofs with the variable-time multi-scalar
   multiplication (wNAF for a single term). The rest of its cost is the pairings (1.1 times
   arkworks) and the hash to the curve (1.9 times).
-- **Secret digits in memory.** With `constant-time`, `sum_of_products` wipes the signed digits it
-  derives from the scalars of a sum before it returns (`bls12_381_plus` 0.10.1, with
-  `elliptic-curve-tools` 0.4.0). Without it, the variable-time multiplication copies the scalars,
-  their signed digits and, for a single term, their wNAF form into heap buffers that it does not
-  wipe (module `curve`).
+- **Secret digits in memory.** With `zeroize`, the regular Straus method wipes the recoded digits
+  of the scalars, its tables and the selected entry before it returns. Without `constant-time`,
+  the variable-time multiplications copy the scalars into heap buffers that they do not wipe, even
+  with `zeroize`: `group`'s wNAF keeps the wNAF form of a single product's scalar, and
+  `sum_of_products_vartime` the pairs of scalars and points and their signed digits (module
+  `curve`).
 - **Jali's prover and `ntru-trapdoor`** run in constant time as far as checked with the feature
   `constant-time` since Jali 0.4.1 and `ntru-trapdoor` 0.2.1, the helper's key generation and the
   expansion of its key included. Jali 0.4.0 branched on secrets in the bits of its witness
