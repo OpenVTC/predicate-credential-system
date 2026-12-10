@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/OpenVTC/predicate-credential-system/compare/predicate-credential-system-v0.2.0...predicate-credential-system-v0.3.0) - 2026-12-10
+
+### Other
+
+- *(deps)* bump p521 to 0.14.1 (RUSTSEC-2026-0662) ([#16](https://github.com/OpenVTC/predicate-credential-system/pull/16))
+- *(deps)* bump serde_json to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) ([#15](https://github.com/OpenVTC/predicate-credential-system/pull/15))
+- *(deps)* lock affinidi-net-guard 0.1.4 ([#14](https://github.com/OpenVTC/predicate-credential-system/pull/14))
+- *(kiprf)* [**breaking**] remove the unused TagMatrix::ROWS and TagMatrix::COLUMNS ([#13](https://github.com/OpenVTC/predicate-credential-system/pull/13))
+
 ## [0.2.0](https://github.com/OpenVTC/predicate-credential-system/compare/predicate-credential-system-v0.1.0...predicate-credential-system-v0.2.0) - 2026-12-03
 
 Breaking release. The protocol is now pcreds, the curve layer moves from arkworks to
