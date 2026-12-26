@@ -37,8 +37,7 @@
 
 use side_channel_toolkit::wipe::Secret;
 use voleith::{
-    Eval, Gf128, Statement,
-    cs::challenge_coefficients,
+    Challenge, Eval, Level, Statement, Val,
     gadgets::{
         keccak::{self, Byte, Layout},
         uov,
@@ -118,8 +117,9 @@ pub(crate) struct Relation<'a> {
 /// The label of the coefficients that combine the UOV equations.
 const GAMMA_LABEL: &[u8] = b"PCS/UOV-GAMMA";
 
-/// The coefficients `γ` and `P* = Σ γ_e P_e` of the UOV constraint, or nothing.
-pub(crate) type Prepared = Option<(Vec<Gf128>, Vec<Gf128>)>;
+/// The coefficients `γ` and `P* = Σ γ_e P_e` of the UOV constraint in the field of the level `L`,
+/// or nothing.
+pub(crate) type Prepared<L> = Option<(Vec<<L as Level>::Field>, Vec<<L as Level>::Field>)>;
 
 fn kind_name(kind: ProofKind) -> &'static [u8] {
     match kind {
@@ -153,7 +153,7 @@ impl Relation<'_> {
 }
 
 /// `out_i + bit_i(public) = 0` for every output bit.
-fn constrain_public<E: Eval>(e: &mut E, out: &[voleith::Val<E::L>], public: &[u8]) {
+fn constrain_public<E: Eval>(e: &mut E, out: &[Val<E::L>], public: &[u8]) {
     for (i, v) in out.iter().enumerate() {
         let bit = e.constant_bit((public[i / 8] >> (i % 8)) & 1);
         let c = e.add(*v, bit);
@@ -162,7 +162,7 @@ fn constrain_public<E: Eval>(e: &mut E, out: &[voleith::Val<E::L>], public: &[u8
 }
 
 impl Statement for Relation<'_> {
-    type Prepared = Prepared;
+    type Prepared<L: Level> = Prepared<L>;
 
     fn witness_bits(&self) -> usize {
         self.offsets().bits
@@ -193,10 +193,10 @@ impl Statement for Relation<'_> {
         }
     }
 
-    fn prepare(&self, chall2: &[u8; 56]) -> Prepared {
+    fn prepare<L: Level>(&self, chall2: &Challenge<L>) -> Prepared<L> {
         match (self.kind, self.hvk) {
             (ProofKind::Possession | ProofKind::Attestation, Some(hvk)) => {
-                let gamma = challenge_coefficients(chall2, GAMMA_LABEL, PARAMS.m());
+                let gamma = chall2.coefficients(GAMMA_LABEL, PARAMS.m());
                 let combined = uov::combine(hvk.expanded(), &gamma);
                 Some((gamma, combined))
             }
@@ -204,7 +204,7 @@ impl Statement for Relation<'_> {
         }
     }
 
-    fn constraints<E: Eval>(&self, prepared: &Prepared, e: &mut E) {
+    fn constraints<L: Level, E: Eval<F = L::Field>>(&self, prepared: &Prepared<L>, e: &mut E) {
         let off = self.offsets();
         if let (Some(rho), Some(hcom)) = (off.rho, off.hcom) {
             let state = keccak::shake256_input(e, &Self::hcom_input(rho));
@@ -279,15 +279,9 @@ pub(crate) fn witness(
         w[at / 8..at / 8 + bytes.len()].copy_from_slice(bytes)
     };
     // the inputs of the hashes and the states of their permutations hold `usk`, `ρ` and the
-    // credential: every buffer is wiped on drop
-    let put_states = |w: &mut [u8], at: usize, block: &keccak::State| {
-        let (committed, output) = layout.witness(block);
-        let (committed, _output) = (Secret::new(committed), Secret::new(output));
-        for (k, s) in committed.iter().enumerate() {
-            keccak::write_state(w, at + keccak::STATE_BITS * k, s);
-        }
-    };
-    // every input is allocated at its final length, so that no reallocation leaves a copy behind
+    // credential: every buffer is wiped on drop, and `write_witness` writes the states into the
+    // witness without a copy on the heap and wipes the stack below it. Every input is allocated at
+    // its final length, so that no reallocation leaves a copy behind
     if let (Some(at), Some(rho)) = (off.rho, rho.as_ref()) {
         put(&mut w, at, rho);
         let mut hcom_in = Secret::new(Vec::with_capacity(H_COM_LABEL.len() + 32));
@@ -295,7 +289,7 @@ pub(crate) fn witness(
         hcom_in.extend_from_slice(usk);
         hcom_in.extend_from_slice(rho);
         let block = Secret::new(keccak::shake256_block(&hcom_in));
-        put_states(&mut w, off.hcom.expect("with ρ"), &block);
+        layout.write_witness(&block, &mut w, off.hcom.expect("with ρ"));
         if let (Some(cred), Some(salt_at), Some(s_at), Some(c_at), Some(hash_at)) =
             (input.cred, off.salt, off.s, off.c_prime, off.hash)
         {
@@ -306,11 +300,8 @@ pub(crate) fn witness(
             let mut hash_in = Secret::new(Vec::with_capacity(c_prime.len() + cred.salt.len()));
             hash_in.extend_from_slice(&c_prime[..]);
             hash_in.extend_from_slice(&cred.salt);
-            put_states(
-                &mut w,
-                hash_at,
-                &Secret::new(keccak::shake256_block(&hash_in)),
-            );
+            let block = Secret::new(keccak::shake256_block(&hash_in));
+            layout.write_witness(&block, &mut w, hash_at);
         }
     }
     if let (Some(at), Some(point)) = (off.htag, input.point) {
@@ -318,7 +309,8 @@ pub(crate) fn witness(
         htag_in.extend_from_slice(H_TAG_LABEL);
         htag_in.extend_from_slice(usk);
         htag_in.extend_from_slice(point);
-        put_states(&mut w, at, &Secret::new(keccak::shake256_block(&htag_in)));
+        let block = Secret::new(keccak::shake256_block(&htag_in));
+        layout.write_witness(&block, &mut w, at);
     }
     w
 }
@@ -326,15 +318,21 @@ pub(crate) fn witness(
 #[cfg(test)]
 mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
-    use voleith::{Profile, cs::CheckEval, proof::prove_unchecked, prove, verify};
+    use voleith::{Gf128, L128, Profile, cs::CheckEval, proof::prove_unchecked, prove, verify};
 
     use super::*;
     use crate::{
         kiprf::hash::h_tag,
-        pcreds::uov::base::{SigmaUov, UovTape},
+        pcreds::uov::{
+            Fast, Small, UovVariant,
+            base::{SigmaUov, UovTape},
+            rng::Bridge,
+        },
     };
 
     const LAYOUTS: [Layout; 2] = [Layout::DEGREE_2, Layout::DEGREE_16];
+    /// The profiles of the variants.
+    const PROFILES: [Profile<L128>; 2] = [Small::PROFILE, Fast::PROFILE];
 
     struct Fixture {
         hvk: UovVerificationKey,
@@ -413,9 +411,10 @@ mod tests {
                 let rel = relation(&f, kind, layout);
                 assert_eq!(rel.witness_bits(), bits, "{kind:?}");
                 let w = witness_of(&f, kind, &layout);
-                let prepared = rel.prepare(&[3; 56]);
-                let mut check = CheckEval::new(&w, rel.degree() as u32);
-                rel.constraints(&prepared, &mut check);
+                let chall2 = Challenge::<L128>::from_slice(&[3; 56]).expect("56 bytes at λ = 128");
+                let prepared = rel.prepare(&chall2);
+                let mut check = CheckEval::<Gf128>::new(&w, rel.degree() as u32);
+                rel.constraints::<L128, _>(&prepared, &mut check);
                 assert_eq!(
                     check.first_failure(),
                     None,
@@ -432,11 +431,12 @@ mod tests {
         let f = fixture(2);
         let mut rng = StdRng::seed_from_u64(3);
         for layout in LAYOUTS {
-            for profile in Profile::ALL {
+            for profile in PROFILES {
                 for kind in KINDS {
                     let rel = relation(&f, kind, layout);
                     let w = witness_of(&f, kind, &layout);
-                    let proof = prove(&profile, &rel, &w, b"ctx", &mut rng).expect("prove");
+                    let proof =
+                        prove(&profile, &rel, &w, b"ctx", &mut Bridge(&mut rng)).expect("prove");
                     assert_eq!(verify(&profile, &rel, b"ctx", &proof), Ok(()), "{kind:?}");
                     assert!(verify(&profile, &rel, b"other", &proof).is_err());
                 }
@@ -452,13 +452,13 @@ mod tests {
         let g = fixture(5);
         let mut rng = StdRng::seed_from_u64(6);
         let layout = Layout::DEGREE_16;
-        let profile = Profile::FAST;
+        let profile = Fast::PROFILE;
         // an attestation whose tag comes from another key, with f's credential
         let mut rel = relation(&f, ProofKind::Attestation, layout);
         rel.tag = Some((&g.tag, &f.point));
         let w = witness_of(&f, ProofKind::Attestation, &layout);
-        assert!(prove(&profile, &rel, &w, b"", &mut rng).is_err());
-        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut rng).unwrap();
+        assert!(prove(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).is_err());
+        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).unwrap();
         assert!(verify(&profile, &rel, b"", &forged).is_err());
         // a possession proof with g's credential and f's key
         let rel = relation(&f, ProofKind::Possession, layout);
@@ -472,20 +472,20 @@ mod tests {
                 point: None,
             },
         );
-        assert!(prove(&profile, &rel, &w, b"", &mut rng).is_err());
-        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut rng).unwrap();
+        assert!(prove(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).is_err());
+        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).unwrap();
         assert!(verify(&profile, &rel, b"", &forged).is_err());
         // an issuance proof for another request
         let mut rel = relation(&f, ProofKind::Issuance, layout);
         rel.request = Some(&g.request);
         let w = witness_of(&f, ProofKind::Issuance, &layout);
-        assert!(prove(&profile, &rel, &w, b"", &mut rng).is_err());
-        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut rng).unwrap();
+        assert!(prove(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).is_err());
+        let forged = prove_unchecked(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).unwrap();
         assert!(verify(&profile, &rel, b"", &forged).is_err());
         // a proof under another helper key
         let rel = relation(&f, ProofKind::Possession, layout);
         let w = witness_of(&f, ProofKind::Possession, &layout);
-        let proof = prove(&profile, &rel, &w, b"", &mut rng).unwrap();
+        let proof = prove(&profile, &rel, &w, b"", &mut Bridge(&mut rng)).unwrap();
         let other = Relation {
             hvk: Some(&g.hvk),
             ..relation(&f, ProofKind::Possession, layout)

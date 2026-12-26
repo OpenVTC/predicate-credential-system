@@ -38,7 +38,7 @@
 //!
 //! # Side channels
 //!
-//! With the feature `constant-time`, on by default, Jali 0.4.1 and `ntru-trapdoor` 0.2.1 run in
+//! With the feature `constant-time`, on by default, Jali 0.5.0 and `ntru-trapdoor` 0.2.2 run in
 //! constant time as far as checked, as their documentation states: the samplers, the rejection
 //! tests, the products with secret polynomials, the arithmetic, the witness mapping, and the
 //! helper's key generation and the expansion of its key. This module's own reductions and
@@ -100,7 +100,7 @@ pub const E_COUNT: usize = M.div_ceil(E_DEG);
 pub const Q_MAX: u64 = 1 << 48;
 /// The Jali release this crate is built against and pins exactly (`Cargo.toml`). It enters the
 /// digest of the lattice `pp`: Jali promises no stability of its proof encoding or transcripts.
-pub const JALI_VERSION: &str = "0.4.1";
+pub const JALI_VERSION: &str = "0.5.0";
 /// Whether the lattice proofs of this build are straight-line extractable: Jali's extractable
 /// mode (Katsumata's transform, CRYPTO 2021, in the classical random-oracle model) by default,
 /// plain Fiat–Shamir with the feature `lattice-plain` unless `lattice-extractable` overrides it.

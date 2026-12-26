@@ -1,8 +1,8 @@
 //! Interoperability of `Σ-BBS` under IETF parameters (`pcreds::pairing::ietf`) with
-//! `affinidi-bbs` 0.3.3, the BBS crate of the Affinidi / OpenVTC stack (IETF BBS, ciphersuite
-//! BLS12-381-SHA-256, curve backend `bls12_381_plus`). The two stacks share no type: everything
-//! crosses as bytes, through the `to_ietf_bytes` / `from_ietf_bytes` bridges, and through their
-//! public hashing functions for the parameters.
+//! `affinidi-bbs` 0.5.0, the BBS crate of the Affinidi / OpenVTC stack (IETF BBS, ciphersuite
+//! BLS12-381-SHA-256, curve backend `bls12_381_plus`, the release of this crate since 0.5.0).
+//! Everything crosses as bytes, through the `to_ietf_bytes` / `from_ietf_bytes` bridges, and
+//! through their public hashing functions for the parameters.
 //!
 //! The deployments follow "Setting up a deployment" of the module docs: the helper's key is made
 //! by THEIR `keygen` first, `pp` is set up after it with `Protocol::setup_with_params`, and the
@@ -23,14 +23,14 @@
 //!   another challenge): neither verifier accepts the other's proofs.
 //!
 //! Finding pinned by `blind_issuance_with_no_signer_message_crosses_both_ways`: affinidi-bbs
-//! 0.3.3 accepts blind signing with ZERO signer messages (their `blind_sign` and `blind_verify`
+//! 0.5.0 accepts blind signing with ZERO signer messages (their `blind_sign` and `blind_verify`
 //! with `messages = []`). The blind and pseudonym drafts have test vectors of that shape, against
 //! which affinidi-bbs tests its own `blind_sign` and which the unit tests of the module check. So
 //! `Interface::Blind` certifies exactly `(usk, ρ)`, as `Interface::BlindPseudonym` does.
 //!
 //! Our side is seeded (`StdRng::seed_from_u64`, the seed at each test). Their `commit`,
 //! `nym_commit` and `proof_gen` draw their random scalars from the operating system
-//! (affinidi-bbs 0.3.3 offers no seeded variant in its public API), so those values differ
+//! (affinidi-bbs 0.5.0 offers no seeded variant in its public API), so those values differ
 //! between runs; every assertion holds for every choice of them.
 
 use affinidi_bbs::{self as abbs, Ciphersuite};

@@ -48,14 +48,14 @@
 //! (feature `lattice`): the lattice base `Σ-vSIS` with an NTRU trapdoor (the sibling crate
 //! `ntru-trapdoor`), the short-key LWR tag, and Jali proofs, under the same
 //! [`pcreds::Protocol`]. An attestation is a proof of 504.6 KB in the default, straight-line
-//! extractable build (90.5 KB with the feature `lattice-plain`) that takes about 0.6 s to make
-//! and 0.24 s to check at one thread on an Apple M4, with up to about 0.25 GB of memory.
+//! extractable build (90.5 KB with the feature `lattice-plain`) that takes about 1.4 s to make
+//! and 0.7 s to check at one thread on an AMD EPYC with AVX2, with up to about 0.25 GB of memory.
 //!
 //! The UOV instantiation is the third backend, `pcreds::uov::UovBackend` (feature `uov`): the
 //! base `Σ-UOV`, a UOV signature (uov-Ip of the round-3 specification) on a SHAKE256
 //! commitment, the hash tag `Tag_Hash` and VOLE-in-the-head proofs, under the same
 //! [`pcreds::Protocol`]. An attestation is a proof of 33.7 KB in the variant `Small` (48.3 KB in
-//! `Fast`) that takes 22 ms to make and 13 ms to check (11 ms and 3.4 ms in `Fast`) on an
+//! `Fast`) that takes 13.5 ms to make and 7.3 ms to check (7.8 ms and 1.8 ms in `Fast`) on an
 //! Apple M4.
 //!
 //! ## Conventions

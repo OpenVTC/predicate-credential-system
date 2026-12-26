@@ -70,7 +70,7 @@ path) and why.
   points and scalars, unknown reply variants), and one JSON form per object (a message is
   refused as the array of its members, a reply as `{"fail": null}`).
 * **`tests/bbs_ietf_interop.rs`**: `Σ-BBS` under IETF parameters (`pcreds::pairing::ietf`)
-  against the pinned dev-dependency `affinidi-bbs` 0.3.3: credentials issued through the
+  against the pinned dev-dependency `affinidi-bbs` 0.5.0: credentials issued through the
   protocol are IETF BBS signatures and the other way round, received IETF parameters, and proofs
   that do not cross over (see [Encodings](./encodings.md)).
 
@@ -84,7 +84,7 @@ path) and why.
   codec and the pairing extension), the duplex sponge (`hash::duplex_sponge`), the strict byte
   decoding (`serialization`), the non-zero scalar sampler,
   and the IETF hashing of `pcreds::pairing::ietf` (RFC 9380 test vectors, fixtures of the BBS
-  drafts as vendored by `affinidi-bbs` 0.3.3).
+  drafts as vendored by `affinidi-bbs` 0.5.0).
 * **`tests/sigma_protocol.rs`**: the sigma layer on relations over `G_1`, `G_2`, `G_T` and
   mixtures of them, over BLS12-381: completeness, simulated transcripts, special soundness with
   shared variables, and the Fiat–Shamir transform.
@@ -200,6 +200,12 @@ of them at the lattice backend), `lattice_flows` 206 s, `lattice_attacks` 173 s,
 modules took 37 s (53 tests). The same suites took 62 minutes and peaked at 2.0 GB with 13
 components of `x_0` (the statistical variant, earlier the same day), and 16 minutes in Stage 1
 (`ℓ_r = 2`, no lower bound on `‖s‖²`).
+
+With Jali 0.5.0 the same suites of both builds, with `application_context` and `serde_json`, ran on
+the AMD EPYC of the measurements below (2026-12-26, rustc 1.101.0, six suites at once): every test
+passes, 91 in each build, with a peak resident set of 0.18 GB. The last command passes as well,
+with 1.55 GB on six threads, and so do the unit tests of the lattice modules (58 in each build).
+All of it took five minutes.
 
 ### The UOV instantiation (feature `uov`)
 
@@ -347,19 +353,18 @@ first prints the SIZES of the objects it handles.
 
 * **Seeds.** Every test and benchmark draws from `StdRng::seed_from_u64` with the seed written at
   the call site, so a run is reproducible on the same toolchain and dependencies. The exceptions
-  are recorded where they occur: `affinidi-bbs` 0.3.3 draws its own randomness in `commit`,
+  are recorded where they occur: `affinidi-bbs` 0.5.0 draws its own randomness in `commit`,
   `nym_commit` and `proof_gen` (no seeded variant in its public API), and the
   `docs/operating-a-helper.md` example of the lattice helper uses the operating system's CSPRNG on
   purpose.
 * **Toolchain.** The minimum supported Rust is 1.95.0 (`rust-version`, edition 2024); CI runs
   1.95.0 and stable. Record `rustc --version` with every measurement.
 * **Dependencies.** `Cargo.lock` is committed and CI builds with `--locked`. Jali and
-  `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.4.1`,
-  `ntru-trapdoor` `=0.2.1`), and
-  `lattice::JALI_VERSION` repeats Jali's version (a unit test keeps the two equal; it enters the
-  digest of the lattice `pp`).
-  `affinidi-bbs` is pinned to `=0.3.3`, `bls12_381_plus` to `=0.10.1`, and `rand` stays 0.8 (the
-  crate's generators implement the rand_core 0.6 traits).
+  `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.5.0`, `ntru-trapdoor`
+  `=0.2.2`), as do quadric-uov (`=0.3.0`) and voleith (`=0.5.0`), and `lattice::JALI_VERSION`
+  repeats Jali's version (a unit test keeps the two equal; it enters the digest of the lattice
+  `pp`). `affinidi-bbs` is pinned to `=0.5.0`, `bls12_381_plus` to `=0.10.1`, and `rand` stays
+  0.8 (the crate's generators implement the rand_core 0.6 traits).
 * **Timings** depend on the machine, the compiler, the features (`parallel`) and the load:
   record them with `rustc --version`, the commit and the features, pin the benchmark to one core
   for single-thread numbers (on Linux `taskset -c N`), and set `RAYON_NUM_THREADS` when
@@ -607,6 +612,39 @@ Against the paper's lattice row (`tab:comparison`), with identical sizes, the ch
 2.8 times less time, the provers 2.0 to 2.7 times less, `BlindIssue` 1.2 times and `Unblind`
 1.4 times. The repository does not hold the run behind that row.
 
+### After 0.2.0 (Jali 0.5.0)
+
+The same proofs with this version and with 0.2.0 (Jali 0.4.1), with this crate's default features
+and `lattice`, on one core of an AMD EPYC Milan (Zen 3, with AVX2):
+
+| function | 0.2.0 | now | ratio |
+|---|---:|---:|---:|
+| `attest` | 2.50 s | 1.58 s | 0.63 |
+| `check_attestation` | 927 ms | 667 ms | 0.72 |
+| `request_credential` at `k = 5` | 1.20 s | 873 ms | 0.73 |
+| `evaluate_request` at `k = 5` | 4.98 s | 3.62 s | 0.73 |
+| `prove` | 1.92 s | 1.14 s | 0.59 |
+| `verify` | 633 ms | 408 ms | 0.65 |
+| `request_attestation` | 488 ms | 373 ms | 0.76 |
+| `receive_attestation_request` | 249 ms | 203 ms | 0.81 |
+| `respond` | 835 µs | 821 µs | 0.98 |
+| `unblind` | 85.1 µs | 84.7 µs | 1.00 |
+| `helper_keygen` | 139 ms | 140 ms | 1.00 |
+
+Jali's kernels for AVX2, new in 0.4.2, explain it, and it has the like for NEON (its changelog
+gives 0.45 to 0.74 for proofs and checks on this processor, and 0.66 to 0.90 on an M4). The
+helper's `BlindIssue` and key generation are `ntru-trapdoor`'s, which is as fast as before.
+
+Measured on 2026-12-26 (rustc 1.101.0, a KVM guest of 128 cores at a load average of 250, the
+measuring core free of other work): the CPU time of six calls of each function, call `i` with the
+coins of `StdRng::seed_from_u64(0x6162_0000 + i)` in both versions, in three rounds that alternate
+them, the mean over the calls of each call's least time. The time of a prover depends on how often
+its rejection sampling restarts, so both versions made the same proofs: for this comparison alone,
+the new one ran with `lattice::JALI_VERSION` set back to 0.4.1. With its own public parameters the
+new version drew other coins, and its six attestations took 0.8 to 1.6 s. For the same reason a
+short run of `cargo bench --bench lattice` does not compare the provers, since it times one to
+three proofs of each. Its checks give the ratios of the table, within 0.01.
+
 ## Measurements of the UOV instantiation
 
 Measured on 2026-11-24 (local time, from 23:45) on the Apple M4 of the lattice measurements (4
@@ -673,9 +711,45 @@ the M4 takes 32 µs, 9.6 µs and 11 ms. The products of GF(2⁸) multiply eight 
 without the table lookups of NEON's `TBL`, and those of GF(2¹²⁸) without a carry-less
 multiplication instruction. x86-64 processors have `PSHUFB` (SSSE3) and `PCLMULQDQ` for them,
 outside the baseline target, so that they would be detected at run time: this code does not use
-them yet.
+them yet. (0.2.0 has both, and the releases of quadric-uov and voleith pinned after it the wider
+ones: `docs/constant-time.md`, "x86-64".)
 
-* **Degree 16 against degree 2.** At these parameters degree 16 is smaller and faster in every
+**After 0.2.0**, with quadric-uov 0.3.0 and voleith 0.5.0, the same proofs take less time, before →
+after:
+
+| function | `Small` | `Fast` | `SmallDegree2` | `FastDegree2` |
+|---|---|---|---|---|
+| `attest` | 21.3 → 13.5 ms | 11.1 → 7.84 ms | 42.9 → 31.2 ms | 11.9 → 7.32 ms |
+| `check_attestation` | 12.5 → 7.34 ms | 3.13 → 1.80 ms | 40.9 → 29.7 ms | 9.94 → 5.72 ms |
+| `request_credential/k=5` | 16.0 → 9.19 ms | 7.39 → 5.11 ms | 30.2 → 21.2 ms | 8.41 → 5.14 ms |
+| `evaluate_request/k=5` | 72.3 → 42.2 ms | 17.8 → 10.2 ms | 233 → 166 ms | 56.8 → 32.9 ms |
+| `prove` | 16.9 → 10.3 ms | 7.86 → 5.49 ms | 31.1 → 21.5 ms | 8.29 → 5.06 ms |
+| `verify` | 10.3 → 5.59 ms | 2.42 → 1.32 ms | 28.3 → 19.7 ms | 6.84 → 3.87 ms |
+| `request_attestation` | 11.4 → 5.69 ms | 4.14 → 2.68 ms | 18.1 → 11.1 ms | 4.35 → 2.44 ms |
+| `receive_attestation_request` | 7.53 → 3.32 ms | 1.45 → 0.661 ms | 16.1 → 10.1 ms | 3.60 → 1.91 ms |
+
+That is 0.50 to 0.73 of the time for the proofs and 0.44 to 0.72 for the checks. In `Σ-UOV`,
+`blind_issue` takes 15.4 µs (27.8 before), `keygen` 388 µs (609), the decoding of the signing key
+210 µs (391) and that of `hvk` 63.3 µs (75.5), and `verify`, `unblind` and `prepare_issue` the
+same time as before. The provers of `FastDegree2` now take 0.91 to 1.01 of the time of those of
+`Fast`, where they took 1.05 to 1.14 of it (compare the next item). The pairing-based functions,
+whose code did not change, took the same time in the same rounds, within 2 %.
+
+Measured on 2026-12-26 on the same M4 (rustc 1.101.0, this crate's default features, `constant-time`
+among them, one thread, on battery power, load average 7 to 12 from other work): the benchmarks
+built before and after the change, in three rounds that alternate them, each process in the
+scheduler's user-interactive class, the least of criterion's means of each function, by
+`cargo bench --bench uov -- --quick --warm-up-time 0.2 --measurement-time 1`.
+
+On the AMD EPYC of the lattice measurements ("After 0.2.0 (Jali 0.5.0)"), where voleith now has code
+for VAES and VPCLMULQDQ, the same command gives, in `Small` / `Fast`, 36.4 / 23.4 ms for an
+attestation (108 / 79.6 before) and 17.3 / 4.90 ms for its check (36.2 / 11.0), 98.6 / 27.8 ms for
+the helper's evaluation at `k = 5` (207 / 62.1), 27.1 / 16.2 ms for a membership proof (79.3 / 54.6)
+and 13.4 / 3.57 ms for its check (28.5 / 8.02), 34.6 µs for `blind_issue` (87.1) and 415 µs for the
+decoding of the signing key (3.64 ms). That is 0.29 to 0.34 of the time for the proofs of `Small`
+and `Fast`, 0.40 to 0.48 for their checks, and 0.39 to 0.51 for both at degree 2.
+
+* **Degree 16 against degree 2.** In the first table degree 16 is smaller and faster in every
   cell: proofs 3.8 to 4.7 times shorter, checks 2.1 to 3.4 times faster, and proving 1.6 to 2.2
   times faster in `Small` and 1.0 to 1.3 times in `Fast`, where the prover's 16 evaluation points
   cost nearly what the longer VOLE rows of degree 2 cost.
@@ -767,3 +841,9 @@ With the feature against without it, the ratio of the times:
   change. With the feature, every Jali-based cell is 1.6 to 2.6 times below the paper's stale
   row, and `BlindIssue` 1.37 times above it: `ntru-trapdoor` 0.2.0 made `SampPre` constant time
   at `Params::PCS` in every build.
+- **After 0.2.0** (2026-12-26, on the AMD EPYC and by the method of "After 0.2.0 (Jali 0.5.0)", with
+  25 to 40 calls of each pairing-based and UOV function): the feature costs 0 % to 7 % in the
+  pairing-based functions, 9 % to 18 % in UOV's `BlindIssue` and nothing measurable in the other UOV
+  functions, 31 % to 63 % in the Jali proofs and 1 % to 69 % in their checks. The helper's key
+  generation in the lattice instantiation takes 141 ms with it and 13.7 ms without, since NTRUSolve
+  then runs in constant time.

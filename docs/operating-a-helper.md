@@ -355,9 +355,10 @@ deployment, sessions and contact names. The lattice helper has more to look afte
   paper's remedy, accepting attestations under each of the helper's keys, §6.2.3, "Issuance cap",
   is not implemented). Rotation also splits the attesters' anonymity sets by key. At `2^48`
   issuances per key, rotation is not expected in practice.
-* **Memory and time per request.** Verifying one attestation is a Jali verification of about
-  0.24 s at one thread (Apple M4, Jali 0.3.4) and up to about 0.25 GB in the default, extractable
-  build, and up to about 0.18 GB in the plain build (feature `lattice-plain`). `evaluate_request` verifies `π_iss` and then the
+* **Memory and time per request.** Verifying one attestation is a Jali verification of about 0.7 s
+  at one thread (AMD EPYC with AVX2, Jali 0.5.0) and up to about 0.25 GB in the default,
+  extractable build, and up to about 0.18 GB in the plain build (feature `lattice-plain`).
+  `evaluate_request` verifies `π_iss` and then the
   attestations of the request, each at most once and none of a tag already counted. The requester
   chooses their number, so **set a limit**: `Policy::threshold(k)?.with_max_attestations(m)`
   refuses a request with more than `m` attestations before any proof is verified
@@ -391,8 +392,8 @@ deployment, sessions and contact names. The lattice helper has more to look afte
   decoders bound every proof before they read it. The JSON decoders refuse a leaf longer than
   the text of the longest valid one of its role before they decode it, so the cost of parsing
   a message is linear in its length; bound the length of the whole text at your transport.
-* **Constant time.** With the feature `constant-time`, on by default, Jali 0.4.1 and
-  `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, `SampPre` and the
+* **Constant time.** With the feature `constant-time`, on by default, Jali 0.5.0 and
+  `ntru-trapdoor` 0.2.2 compute on secrets in constant time as far as checked, `SampPre` and the
   key generation included. A requester can trigger `SampPre` on targets it influences, so keep
   the feature on wherever a requester can time the helper.
 * **The proofs.** Build the helper with the default lattice proofs, Katsumata's transform: the
@@ -448,15 +449,16 @@ contact names. Its helper is simpler to run than the lattice one:
   enters the name of the instantiation and the encoding of its parameters, so every party of a
   deployment builds with the same one, and objects of another variant are refused. `Small` has
   the shorter proofs and `Fast` the faster checks.
-* **Time and memory per request.** Verifying one attestation takes 12.7 ms (`Small`) or 3.35 ms
-  (`Fast`) on an Apple M4, a request at `k = 5` 73.8 or 19.2 ms, with a few megabytes of memory.
+* **Time and memory per request.** Verifying one attestation takes 7.3 ms (`Small`) or 1.8 ms
+  (`Fast`) on an Apple M4, a request at `k = 5` 42 or 10 ms, with a few megabytes of memory.
   Limit the number of attestations per request all the same (`with_max_attestations`). Every
   proof of a kind has one length per variant, which the decoders and verifiers check before any
   other work: an attestation has 33,671 bytes (`Small`) or 48,324 (`Fast`).
-* **Side channels.** Its timing was screened on an Apple M4 and an AMD EPYC, and Valgrind's
-  Memcheck finds no branch and no memory address that depends on a secret on x86-64
-  ([Constant-time behaviour](./constant-time.md),
-  [Design notes](./design-notes.md#the-uov-instantiation-feature-uov)).
+* **Side channels.** With the feature `constant-time` (on by default), its timing was screened
+  on an Apple M4 and an AMD EPYC, and Valgrind's Memcheck finds no branch and no memory address
+  that depends on a secret on x86-64 ([Constant-time behaviour](./constant-time.md), [Design
+  notes](./design-notes.md#the-uov-instantiation-feature-uov)). Keep the feature on wherever a
+  requester can time the helper.
 
 ```rust
 use predicate_credential_system::pcreds::{

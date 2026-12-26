@@ -70,6 +70,7 @@ use uov::{
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::rng::Bridge;
 use crate::{error::Error, kiprf::hash::HashTagKey};
 
 /// The UOV parameter set of `Σ-UOV`: uov-Ip, `(q, n, m) = (256, 119, 45)`.
@@ -542,7 +543,7 @@ impl SigmaUov {
     pub fn keygen<R: RngCore + CryptoRng + ?Sized>(
         rng: &mut R,
     ) -> (UovVerificationKey, UovSigningKey) {
-        let pair = uov::keygen(&PARAMS, rng);
+        let pair = uov::keygen(&PARAMS, &mut Bridge(rng));
         (
             UovVerificationKey::from_compressed(pair.public),
             UovSigningKey(pair.secret),
@@ -571,7 +572,7 @@ impl SigmaUov {
         request: &UovRequest,
         rng: &mut R,
     ) -> Result<UovPreCredential, Error> {
-        sk.0.sign(&request.0, rng)
+        sk.0.sign(&request.0, &mut Bridge(rng))
             .map(UovPreCredential)
             .map_err(|_| Error::InvalidIssuanceEncoding)
     }

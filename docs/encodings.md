@@ -293,7 +293,7 @@ the key, and here `h_0` is a function of the key (module docs, "Transparency"). 
 this crate's own checks (`hvk ∈ V_pp`, the public checks of `Π_Possess`, subgroup validation) on
 everything it receives.
 
-`tests/bbs_ietf_interop.rs` runs the bridges against `affinidi-bbs` 0.3.3, the BBS crate of the
+`tests/bbs_ietf_interop.rs` runs the bridges against `affinidi-bbs` 0.5.0, the BBS crate of the
 Affinidi / OpenVTC stack, a pinned dev-dependency that is never part of a build of the library.
 According to that suite (its module docs list what it shows): under `Blind` and
 `BlindPseudonym`, a credential issued through the protocol passes THEIR `blind_verify` /
@@ -403,17 +403,18 @@ Python references (hashlib; `tools/lattice/ref_oracles.py`, `ref_tag.py` and `re
 | `H_mat(hid ‖ d)` for `d` = SHA-256 of `x_0 of the known answers`: first four entries, last entry, sum mod 2^32, SHA-256 of its 430,080-byte packing (20 bits per entry, row-major) | 496402, 514285, 814601, 373056; 159920; 2864530562; `83c01a4e4e6c40c17e20fbd030a2bfe853def93ca4d74d9cbcecf411bae4cb03` |
 | `H_mat(req ‖ 00 01 … 1f)`: the same | 428025, 418361, 942340, 678679; 615441; 2927140858; `79f2ea330ea17730f898ebf167ab8aed56ec61870aac328a71b7ff534e74b9cf` |
 | `Tag(K, x_0)` at that point, for `K_i = ((i · 0x9E3779B1 mod 2^32) >> 16) mod 3 − 1`: first entries, SHA-256 of its encoding | 40124, 45340, 45497, 37072; `8be2ced09c3f47fadf4110f242dd1c0aa7bd4ea01f53022ff836e210c2daf227` |
-| the encoding of `LatticeParams`: length, SHA-256 | 13,319, `e81c9abf3e28c8ed859bab2eea701499c2d32bdb4069f9f97598188cbaa8e4f7` |
-| digest of `pp` | `4555d5ae29f276a5a5be3b219da7822f025948fc1e1a2f0b727d1ed3887f7478` |
-| `d` of the identifier point for `hvk` = (5, …, 5) | `d2367666260827245afc45590ad8dfc29788610be3b6b1219304ba21fe9526c5` |
-| `d` of the recipient point for that `hvk` and `id` = bytes 0..255 then 80 zero bytes (counter 0) | `46a23df01419e8cfc64448eb948829beb6996a558758271153ecc120a636d27e` |
+| the encoding of `LatticeParams`: length, SHA-256 | 13,319, `bf7453ee82727b2530c0562c92e191cdd901eb9e4b9aafeef9fe0182f4b83e5a` |
+| digest of `pp` | `31043a43318ef5a9306a1e8bd49207d33ed18ebaad613adbdb71373de3a57285` |
+| `d` of the identifier point for `hvk` = (5, …, 5) | `7eb1d1ccee8ce43e5384b41996f7c6fecfe58980c8d2f0854c90fba2f9850c39` |
+| `d` of the recipient point for that `hvk` and `id` = bytes 0..255 then 80 zero bytes (counter 0) | `391396391e14e460bb8ba2769ffa3f65cad10b7088e868cf15bc60c088692cfb` |
 
-The last four values are those of the default, extractable build with Jali 0.4.1, whose version the encoding of `LatticeParams` holds. In the plain build
-(feature `lattice-plain`, `ref_contexts.py --plain`) they are 13,163 and
-`a6c1436ae3e145a7feb6dc3d4e9f339ed8611a44e31e0fe12808ca38a7fe887f`,
-`16d10f035475d73024b4a98195fdbe34db5910be9ffac0bfe87271977bf8a8cb`,
-`a16b2debe6f746b24d357501c63ee379ee2a3313edd0f9c92bdb86d2985018ed` and
-`bcc3799b8d067cb97118ffc3dc99e0991152c4df9e28dda987d4ab5b34ec6786`.
+The last four values are those of the default, extractable build with Jali 0.5.0, whose version
+the encoding of `LatticeParams` holds. In the plain build (feature `lattice-plain`,
+`ref_contexts.py --plain`) they are 13,163 and
+`7d534f707481526423d37034fdc752f86b5476e326384b8302b6dae7c4c583d6`,
+`5ac3b33b6d0ac626f4812050601a5580cdd27604475c617482e67f5ece344474`,
+`b987687f6e94d055938ea5a2cedcef50a41faf61d4292a5b444e0d687abeb960` and
+`d6522f95289306e6691e4927c392ec02861eed5f4540dfb4e2a4fd622f50ea6b`.
 
 The parameter sets are pinned by SHA-256 (`lattice::sets`): `tag` `aa598dab…b430`, `att`
 `b7f5fd92…c736`, `iss` `99497d95…1db3`, `possess` `18ad0181…df45`. So are their extraction sets:

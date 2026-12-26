@@ -429,11 +429,10 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   statement against its own set and no other). The release 0.1.1 left the plain mode, its
   parameter check and its proofs as 0.1.0 had them. The release 0.2.0 changed every proof
   and its encoding, and its parameter check still accepted each set for its statement (the same
-  unit test), so the sets carried over unchanged. The pinned release 0.3.0 keeps the proofs,
-  transcripts and parameter check of 0.2.0. Jali
-  derives bounds such as the largest
-  integer coefficient from the constants of a statement, so the sets were derived at the
-  worst-case public data; the
+  unit test), so the sets carried over unchanged. The releases since then keep the proofs and
+  transcripts of 0.2.0, by Jali's changelog, up to the pinned 0.5.0, whose parameter check accepts
+  each set as well. Jali derives bounds such as the largest integer coefficient from the constants
+  of a statement, so the sets were derived at the worst-case public data; the
   derivation, its policy (block sizes of at least 439, 443 for `R_Tag`; lattice-estimator at 128
   bits; the moduli proven prime) and how to reproduce it are in
   [`tools/lattice/sets/README.md`](../tools/lattice/sets/README.md). The sets are embedded,
@@ -537,7 +536,7 @@ record, the contexts and the count of distinct tags are the protocol's, not the 
   two live copies of one stored key count separately (one live instance per stored key;
   [Operating a helper](./operating-a-helper.md)).
 * **Constant time** with the feature `constant-time` (on by default in this crate): with it
-  Jali 0.4.1 and `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, the
+  Jali 0.5.0 and `ntru-trapdoor` 0.2.2 compute on secrets in constant time as far as checked, the
   helper's key generation included, and Valgrind's Memcheck finds no branch and no address that
   depends on a secret in the protocol (`tests/ct_valgrind.rs`). Without it they run in variable
   time ([Constant-time behaviour](./constant-time.md#the-lattice-instantiation)).
@@ -576,7 +575,11 @@ above say of `Protocol` holds for it as written.
 | `Show`, `Proof` | `()` (`ReRand` returns the empty encoding), `UovProof` (fixed length per kind and variant) |
 
 * **Four variants.** `Small` uses the VOLE parameters of FAEST-128s (`τ = 11`, 22,528 leaves),
-  `Fast` those of FAEST-128f (`τ = 16`, 3,072 leaves). Both prove SHAKE256 with constraints of
+  `Fast` those of FAEST-128f (`τ = 16`, 3,072 leaves), both of version 2 of FAEST (voleith's
+  `Profile::SMALL_V2` and `Profile::FAST_V2`). Version 3, which voleith's `SMALL` and `FAST`
+  follow since 0.5.0, changes the parameters of 128f (`τ = 17`, 2,304 leaves) and, in both, the
+  keys of the leaf hashes and the name in the hash of the statement. To move to it would change
+  every proof, and the names of the variants with them. Both prove SHAKE256 with constraints of
   degree 16 (`voleith::gadgets::keccak::Layout::DEGREE_16`: four committed states per
   permutation). `SmallDegree2` and `FastDegree2` commit every state (23 per permutation) and stay
   at degree 2, the configuration of the paper's `lem:base-uov` (e), with proofs 3.8 to 4.7 times
@@ -617,26 +620,39 @@ above say of `Protocol` holds for it as written.
   before it commits to anything.
 * **Fresh randomness**: `KeyGen` draws the 32-byte seed, `BlindIssue` its salt, `PrepareIssue`
   `ρ`, every proof 32 bytes for `voleith`.
-* **The `aes` crate.** `Cargo.lock` moves `aes` from 0.9.3 to 0.9.4, a patch release of the same
-  cipher, under which the VOLE reconstruction of a `Small` verification ran faster here (22.1 ms
-  with 0.9.3 and 13.7 ms with 0.9.4, in single runs timed with `VOLEITH_TRACE`). Another
-  dependency enables `aes/zeroize`, which wipes every key schedule on drop. `voleith` keys tens
-  of thousands of PRGs per proof and holds them in `ManuallyDrop` instead (its README), which took
-  that phase to 7.4 ms. The lattice and pairing code see the same cipher outputs.
+* **The `aes` crate** (with voleith 0.1.0, which computed AES with it on every processor. Since
+  then voleith has its own code for the AES instructions, and the crate is what it falls back
+  to). `Cargo.lock` moves `aes` from 0.9.3 to 0.9.4, a patch release of the same cipher, under
+  which the VOLE reconstruction of a `Small` verification ran faster here (22.1 ms with 0.9.3 and
+  13.7 ms with 0.9.4, in single runs timed with `VOLEITH_TRACE`). Another dependency enables
+  `aes/zeroize`, which wipes every key schedule on drop. `voleith` keys tens of thousands of PRGs
+  per proof and holds them in `ManuallyDrop` instead (its README), which took that phase to 7.4
+  ms. The lattice and pairing code see the same cipher outputs.
 * **The `zeroize` crate.** `Cargo.lock` moves `zeroize` from 1.9.0 to 1.9.2, patch releases that
   fix a potential read of uninitialized memory in a fallback path (1.9.1) and wipe slices faster
   (1.9.2). UOV key generation, which wipes the expanded secret key (278,087 bytes) when it is
   dropped, took 733 µs with 1.9.0 and 577 µs with 1.9.2 (`uov`'s benchmark `uov-Ip/keygen`,
   back to back). Every secret of the crate is wiped as before.
 * **The crates quadric-uov and voleith** come from crates.io, pinned to one release each, and
-  live in their own repositories (votura-io/quadric and votura-io/voleith), with their own tests (the 900 known answers of the UOV reference code, the vectors of faest-rs),
-  benchmarks and `NOTICE` (the code they port: the UOV reference implementation, faest-rs). This
-  crate forbids `unsafe` code, and they do not: they use it for vector instructions, NEON on
-  AArch64 (`TBL` for GF(2⁸), `PMULL` for GF(2¹²⁸)) and SSSE3 and PCLMULQDQ on x86-64 (`PSHUFB`,
-  `PCLMULQDQ`, detected at run time), every block with a `SAFETY` comment, and fall back to
-  portable code elsewhere, which their tests compare with the vector paths. Their features
-  `constant-time` and `zeroize`, which this crate's features of the same names turn on (both by
-  default here), hold the constant-time measures that cost time and the wiping that happens by itself.
+  live in their own repositories (votura-io/quadric and votura-io/voleith), with their own tests
+  (the 900 known answers of the UOV reference code, the vectors of faest-rs), benchmarks and
+  `NOTICE` (the code they port: the UOV reference implementation, faest-rs). This crate forbids
+  `unsafe` code, and they do not: they use it for vector instructions, NEON on AArch64 (`TBL` for
+  GF(2⁸), `PMULL` for GF(2¹²⁸)) with its AES instructions, and on x86-64 SSSE3, AVX2 or AVX-512
+  with GFNI (GF(2⁸)), PCLMULQDQ or VPCLMULQDQ (GF(2¹²⁸)) and AES-NI or VAES, whichever the
+  processor has (detected at run time with their feature `std`, which the PCS turns on).
+  Elsewhere they fall back to portable code, which their tests compare with the vector paths.
+  Their features `constant-time` and `zeroize`, which this crate's features of the same names turn
+  on (both by default here), hold the constant-time measures that cost time and the wiping that
+  happens by itself.
+* **Random number generators.** The two crates take the `CryptoRng` of `rand_core` 0.10, and this
+  crate the `RngCore + CryptoRng` of 0.6, as `bls12_381_plus` and arkworks do. `pcreds::uov` hands
+  the caller's generator over (`rng::Bridge`), and every request reaches it unchanged, so the same
+  generator gives the same keys, signatures and proofs as before.
+* **Memory between proofs.** voleith keeps its large buffers for the next proof or verification
+  (new after 0.2.0, with voleith 0.5.0), at most 32 of each kind, 1.4 to 3.9 MB for the
+  benchmarks of its changelog, those of secrets wiped with the feature `zeroize`.
+  `voleith::release_buffers` frees them.
 
 ### Limitations of the UOV instantiation
 
@@ -648,14 +664,15 @@ above say of `Protocol` holds for it as written.
   in the random-oracle model and gives no reduction for the recommended variant that the box
   follows (the paper, "The unforgeability of UOV").
 * **Side channels.** `benches/dudect.rs` finds no dependence on the backend's secrets on an
-  Apple M4, nor on an AMD EPYC at the scale of its screening (at four times that scale, the
-  holder's check is an open question, `docs/constant-time.md`), and the compiled code of both
-  targets has no secret-dependent branch
-  or address, which Valgrind's Memcheck confirms on x86-64 with the secrets undefined
-  (`tests/ct_valgrind.rs`, in CI), and no division of a secret. The computations on secrets run
-  with Arm's DIT set where the processor has it (side-channel-toolkit's `dit`), and the secrets are
-  wiped on drop with the stack below them (its `wipe`), with the features `constant-time` and
-  `zeroize`, both on by default in this crate. Signing reveals how many vinegar vectors it
-  tried. Where secrets drive the arithmetic, and how, is listed in
-  `docs/constant-time.md`.
+  Apple M4, nor on an AMD EPYC (the holder's check was flagged there at four times the scale,
+  through the design of the test and the noise as far as a later screen tells,
+  `docs/constant-time.md`), and Valgrind's Memcheck finds no secret-dependent branch or address on
+  x86-64 with the secrets undefined (`tests/ct_valgrind.rs`, in CI). The compiled code of both
+  targets was read for quadric-uov and voleith 0.1.0, without a secret-dependent branch or address
+  and without a division of a secret, and the checks of their repositories cover the releases
+  since. The computations on secrets run with Arm's DIT set where the processor has it
+  (side-channel-toolkit's `dit`), and the secrets are wiped on drop with the stack below them (its
+  `wipe`). All of this holds with the features `constant-time` and `zeroize`, both on by default
+  in this crate. Signing reveals how many vinegar vectors it tried. Where secrets drive the
+  arithmetic, and how, is listed in `docs/constant-time.md`.
 * **Nothing here is audited.**

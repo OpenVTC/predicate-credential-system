@@ -43,7 +43,9 @@ group         = { version = "0.14", default-features = false, features = ["alloc
 hash2curve    = { version = "0.14", default-features = false }
 sha2          = { version = "0.11", default-features = false }
 # The random number generator traits of every randomized algorithm (`RngCore + CryptoRng`), those
-# of rand 0.8.
+# of rand 0.8, as in `bls12_381_plus` and arkworks. They are part of this crate's API, so that a
+# move to rand_core 0.10 changes every caller. quadric-uov and voleith take the `CryptoRng` of
+# 0.10, which `pcreds::uov` makes from these (`rng::Bridge`).
 rand_core     = { version = "0.6", default-features = false }
 # arkworks' serialization framework (`CanonicalSerialize`, the wire format of every protocol
 # object) and `ark-std`, which the lattice instantiation still uses. Neither does arithmetic.
@@ -70,8 +72,13 @@ multibase     = { version = "0.9", optional = true }
 # them again and adds the features `constant-time` and `zeroize`, which this crate's features of
 # the same names select (Jali's `simd` stays on). 0.4.1 keeps them once more, takes the bits of
 # its witness mapping without a branch on x86-64, and adds the feature `ctgrind`, which this
-# crate's feature of the same name selects.
-jali          = { version = "=0.4.1", optional = true, default-features = false }
+# crate's feature of the same name selects. 0.4.2 to 0.5.0 keep the proofs as well. 0.4.2 adds
+# kernels for NEON and AVX2 (feature `simd`) and, with `constant-time`, fixes a choice of the
+# prover that could tell one bit of the witness for statements with a much larger approximate
+# bound than those of this crate. 0.5.0 splits Jali into a crate per proof system, each behind a
+# feature, of which this crate selects `lnp` (LNP22 and its statement compiler), so the re-export
+# holds that one alone.
+jali          = { version = "=0.5.0", optional = true, default-features = false, features = ["lnp"] }
 # Optional (feature `lattice`): NTRU trapdoors (TrapGen, SampPre at arbitrary targets, exact
 # arithmetic in R_q for q = 5 mod 8) for the credential base Σ-vSIS
 # (https://crates.io/crates/ntru-trapdoor). Pinned to one release, as Jali is. 0.1.2 and 0.1.3
@@ -85,8 +92,10 @@ jali          = { version = "=0.4.1", optional = true, default-features = false 
 # `Σ-vSIS`, differ from those of 0.1.4, and adds the features `constant-time` and `zeroize`,
 # which this crate's features of the same names select. 0.2.1 gives the same outputs, generates
 # keys and expands them in constant time with the feature `constant-time`, and adds the feature
-# `ctgrind`, which this crate's feature of the same name selects.
-ntru-trapdoor = { version = "=0.2.1", optional = true, default-features = false }
+# `ctgrind`, which this crate's feature of the same name selects. 0.2.2 gives the same outputs and
+# wipes, with the feature `zeroize`, every heap block of its key generation, which left copies of
+# the secret key before.
+ntru-trapdoor = { version = "=0.2.2", optional = true, default-features = false }
 # SHAKE128, RustCrypto's `shake`: the duplex sponge of the Fiat–Shamir transform of the sigma
 # protocols (draft-irtf-cfrg-fiat-shamir-04, suite SHAKE128, module `hash::duplex_sponge`), and
 # with the feature `lattice` the random oracles of the lattice instantiation (H_mat, the
@@ -99,10 +108,12 @@ shake         = "0.1"
 # VOLE-in-the-head proof system (voleith, the FAEST v2 building blocks with constraints of any
 # degree), behind the instantiation Σ-UOV + Tag_Hash. Unlike this crate, they use `unsafe` code,
 # for vector instructions (docs/design-notes.md, "The UOV instantiation"). Pinned to one release,
-# like Jali and ntru-trapdoor. quadric-uov 0.1.1 changes only its documentation: the code, the API
-# and the outputs are those of 0.1.0.
-uov           = { package = "quadric-uov", version = "=0.1.1", optional = true, default-features = false }
-voleith       = { version = "=0.1.0", optional = true, default-features = false }
+# like Jali and ntru-trapdoor. Their feature `std` detects the processor's vector and AES
+# instructions at run time, which 0.1 of both always did. The same random bytes give the keys,
+# signatures and proofs of 0.1: voleith's profiles `SMALL` and `FAST` have the parameters of
+# FAEST v3 since 0.5.0, and `pcreds::uov` keeps those of FAEST v2, `SMALL_V2` and `FAST_V2`.
+uov           = { package = "quadric-uov", version = "=0.3.0", optional = true, default-features = false, features = ["std"] }
+voleith       = { version = "=0.5.0", optional = true, default-features = false, features = ["std"] }
 # Constant-time selection and equality: the table lookups and sign selections of the regular
 # Straus method (`curve::PrimeGroup::mul_ct` and `multi_scalar_mul`), and equality without an early exit
 # (`ConstantTimeEq`) for the secrets of the UOV and lattice instantiations. Already in Cargo.lock
@@ -113,7 +124,7 @@ subtle        = { version = "2.6", default-features = false }
 # pairing of `curve`, and the lattice and UOV code), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`), from the crate that may use `unsafe`
 # code for them.
-side-channel-toolkit = { version = "0.1.3", optional = true, default-features = false, features = ["std"] }
+side-channel-toolkit = { version = "0.2.7", optional = true, default-features = false, features = ["std"] }
 # Optional (feature `parallel`): rayon, for the attestation verifications of a credential request
 # (`pcreds::Protocol::evaluate_request`), which then run in parallel. Already in Cargo.lock through
 # arkworks and Jali (same version, no new crate); it has no default features.

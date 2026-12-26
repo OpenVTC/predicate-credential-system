@@ -168,7 +168,9 @@ to check, the helper's evaluation of a request at `k = 5` 1.29 s / 385 ms, a cre
 and its check 186 ms / 161 ms, and `π_id` 183 ms / 96 ms with its check 49 ms / 47 ms. The
 provers vary with the restarts of their rejection sampling, by up to ±43 % at one thread.
 `respond` (`BlindIssue` and the record) takes 0.26 ms, `Unblind` 0.10 ms, `KeyGen` 5.7 ms and
-`Setup` 0.36 ms. The benchmark process with `parallel` peaked at 0.92 GB. Details: [Testing and
+`Setup` 0.36 ms. The benchmark process with `parallel` peaked at 0.92 GB. With Jali 0.5.0, after
+0.2.0, the same proofs take 0.59 to 0.76 of the time and their checks 0.65 to 0.81, on one core of
+an AMD EPYC with AVX2 (2026-12-26). Details: [Testing and
 benchmarks](./docs/testing-and-benchmarks.md#measurements-of-the-lattice-instantiation).
 
 ### The UOV instantiation (feature `uov`)
@@ -181,7 +183,7 @@ UOV verification equation over one committed witness. The two crates live in the
 repositories (votura-io/quadric and votura-io/voleith), with their own tests and benchmarks. A
 credential is `(s, salt, ρ)`, 151 bytes, `hvk` 46,591 bytes, an identifier 48, and a show is empty.
 Every proof of a kind has one length. At `k = 5`, in the variants `Small` and `Fast` (the VOLE
-parameters of FAEST-128s and FAEST-128f):
+parameters of FAEST-128s and FAEST-128f in version 2 of FAEST):
 
 | object | `Small` | `Fast` |
 |---|---|---|
@@ -190,12 +192,14 @@ parameters of FAEST-128s and FAEST-128f):
 | `π` at `k = 5` | 191,373 | 274,456 |
 | membership proof `π_prove` | 24,823 | 35,476 |
 
-Running times (`cargo bench --bench uov --features uov`, Apple M4, one thread, rustc 1.100.0,
-2026-11-24, criterion's means), `Small` / `Fast`: an attestation takes 21.9 / 11.0 ms to make and
-12.7 / 3.35 ms to check, the helper's evaluation of a request at `k = 5` 73.8 / 19.2 ms, a
-credential request 16.0 / 7.69 ms, a membership proof 17.0 / 7.98 ms and its check 10.7 / 2.54
-ms. `BlindIssue` takes 29.9 µs and `Unblind` 9.5 µs. The variants at degree 2 have proofs 3.8 to
-4.7 times longer and are slower in every function that proves or checks. The timing screening
+Running times (`cargo bench --bench uov`, this crate's default features, Apple M4, one thread, rustc
+1.101.0, 2026-12-26, the least of three runs), `Small` / `Fast`: an attestation takes 13.5 / 7.84
+ms to make and 7.34 / 1.80 ms to check, the helper's evaluation of a request at `k = 5` 42.2 / 10.2
+ms, a credential request 9.19 / 5.11 ms, a membership proof 10.3 / 5.49 ms and its check 5.59 /
+1.32 ms. `BlindIssue` takes 15.4 µs and `Unblind` 9.0 µs. With the releases of quadric-uov and
+voleith in 0.2.0 the proofs took 1.4 to 2.0 times as long and the checks 1.7 to 2.3 times. The
+variants at degree 2 have proofs 3.8 to 4.7 times longer and are slower in every check. Their
+provers take about twice as long in `Small` and about the same time in `Fast`. The timing screening
 covers an Apple M4 and an AMD EPYC: [design notes](./docs/design-notes.md#the-uov-instantiation-feature-uov), [constant
 time](./docs/constant-time.md), [measurements](./docs/testing-and-benchmarks.md#measurements-of-the-uov-instantiation).
 
@@ -350,14 +354,14 @@ feature `jali`.
 |------|---------|-------------|
 | `serde` | no | `Serialize` / `Deserialize` for the protocol objects: messages as camelCase JSON objects whose leaves are multibase base58btc strings, everything else one string; secrets through a wiping adapter. See [Encodings](./docs/encodings.md). |
 | `parallel` | no | rayon-based parallelism inside Jali's prover and verifier and in `ntru-trapdoor`, and across the attestations of a credential request in `Protocol::evaluate_request` (the same verdicts, in batches no wider than the rayon pool, which bounds the memory of a lattice request: up to about 0.25 GB per attestation verification). With the feature `constant-time`, the lattice proofs run in a pool whose threads keep Arm's DIT set (side-channel-toolkit's `dit::pool`). |
-| `simd` | yes | The vector kernels of Jali (AVX-512, BMI1 and BMI2 on x86-64) and `ntru-trapdoor` (AVX2 and AVX-512 on x86-64, NEON and the SHA3 extension on AArch64), chosen at run time when the processor has the instructions, with the portable code everywhere else. They return the outputs of the portable code, so that nothing a party sends depends on its processor. |
+| `simd` | yes | The vector kernels of Jali (AVX2, AVX-512, BMI1 and BMI2 on x86-64, NEON on AArch64) and `ntru-trapdoor` (AVX2 and AVX-512 on x86-64, NEON and the SHA3 extension on AArch64), chosen at run time when the processor has the instructions, with the portable code everywhere else. They return the outputs of the portable code, so that nothing a party sends depends on its processor. |
 | `print-trace` | no | Nested timings from `ark_std` (the lattice instantiation). |
 | `test-utils` | no | Test helpers: the INSECURE hash-to-group oracle `hash::testing` (known discrete logarithms). Never enable in a deployment. |
 | `jali` | no | Re-exports [Jali](https://github.com/etairi/jali) as `predicate_credential_system::jali`, the proof backend of the lattice instantiation. |
-| `lattice` | no | The post-quantum instantiation: the modules `lattice` and `pcreds::lattice` (`LatticeBackend`, `Σ-vSIS`), and `kiprf::LWR`. Its proofs use Katsumata's transform (Jali's extractable mode) by default, with the embedded extraction sets, which gives the straight-line extraction that the protocol needs. Enables `jali` (with Jali's `serde`, which loads the embedded parameter sets) and `ntru-trapdoor`. Jali and `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.4.1`, `ntru-trapdoor` `=0.2.1`). |
+| `lattice` | no | The post-quantum instantiation: the modules `lattice` and `pcreds::lattice` (`LatticeBackend`, `Σ-vSIS`), and `kiprf::LWR`. Its proofs use Katsumata's transform (Jali's extractable mode) by default, with the embedded extraction sets, which gives the straight-line extraction that the protocol needs. Enables `jali` (with Jali's `serde`, which loads the embedded parameter sets) and `ntru-trapdoor`. Jali and `ntru-trapdoor` come from crates.io, pinned to one release each (Jali `=0.5.0`, `ntru-trapdoor` `=0.2.2`). |
 | `lattice-plain` | no | Lattice proofs without Katsumata's transform, several times shorter, which lack the straight-line extraction that the protocol needs: for measurements, not for deployments. It changes the lattice proofs and the digest of the lattice `pp`, so every party of a deployment builds with the same choice, and the two builds refuse each other's parameters and proofs. Enables `lattice`. `lattice-extractable` overrides it. |
 | `lattice-extractable` | no | The proofs with Katsumata's transform that `lattice` makes by default, kept for the commands of earlier versions. Overrides `lattice-plain`, so a build with every feature uses the transform. Enables `lattice`. |
-| `uov` | yes | The UOV instantiation: the module `pcreds::uov` (`UovBackend`, `Σ-UOV`) and `kiprf::TagHash`, on the crates quadric-uov (UOV signatures, round 3) and voleith (VOLE-in-the-head proofs on the FAEST v2 building blocks), from crates.io and pinned to one release each (`=0.1.0`). |
+| `uov` | yes | The UOV instantiation: the module `pcreds::uov` (`UovBackend`, `Σ-UOV`) and `kiprf::TagHash`, on the crates quadric-uov (UOV signatures, round 3) and voleith (VOLE-in-the-head proofs on the FAEST v2 building blocks), from crates.io and pinned to one release each (quadric-uov `=0.3.0`, voleith `=0.5.0`). |
 | `constant-time` | yes | On by default ([constant time](#constant-time)). The constant-time measures that cost time. In the pairing instantiation, the crate's regular Straus method for the products and sums with secret scalars, with Arm's DIT set around them and the pairings (off, the library's variable-time multiplications, which leave copies of the scalars on the heap). In the lattice instantiation, Arm's DIT around `Σ-vSIS`, `Tag_LWR` and every Jali proof (about 1 to 3 % of a proof on the M4, and with `parallel` the proof's threads too), and the features of the same name of Jali and `ntru-trapdoor` (about twice the time of Jali's sampler and of `SampPre` at the PCS set). In the UOV instantiation, Arm's DIT around its computations on secrets, the masked pivot search of its Gaussian elimination, the comparison of its secret keys without an early exit, and the products of GF(2⁸) without lookup tables on targets with neither NEON nor SSSE3 (off, signing takes 16 to 24 % less time). Without it the computations on secrets may run in variable time and the crate claims nothing about timing attacks. See [Constant-time behaviour](./docs/constant-time.md#the-features-constant-time-and-zeroize). |
 | `zeroize` | yes | The wiping that happens by itself: the secrets and temporaries of every instantiation on drop, the stack after UOV key generation, signing and proving, and the SHAKE sponges. Explicit calls of `zeroize` and the `Zeroizing` buffers that the API returns (the encodings of secrets) wipe either way. Forwarded to the features of the same name of Jali, `ntru-trapdoor`, quadric-uov, voleith and side-channel-toolkit. |
 
@@ -372,9 +376,11 @@ instantiations.
 ### Constant time
 
 The feature `constant-time` is on by default. It turns on the constant-time measures that cost
-time, in this crate and in Jali, `ntru-trapdoor`, quadric-uov and voleith. On an Apple M4 it
-costs 5 % to 23 % in the pairing-based provers, 27 % in UOV's `BlindIssue` and at most 4 % in the
-other UOV operations, and 22 % to 85 % in the lattice proofs ([the
+time, in this crate and in Jali, `ntru-trapdoor`, quadric-uov and voleith. On an Apple M4 it cost
+5 % to 23 % in the pairing-based provers, 27 % in UOV's `BlindIssue` and at most 4 % in the other
+UOV operations, and 22 % to 85 % in the lattice proofs, with the releases in 0.2.0. With those
+pinned now, on an AMD EPYC, it costs at most 7 % in the pairing-based functions, 9 % to 18 % in
+UOV's `BlindIssue` and 31 % to 63 % in the lattice proofs ([the
 measurements](./docs/testing-and-benchmarks.md#the-cost-of-the-feature-constant-time-against-the-papers-table-2026-11-30)).
 Turn it off only where nobody who must not learn a secret can measure how long an operation
 takes, with `default-features = false, features = ["zeroize", "simd", "uov"]` where the crate is a
@@ -438,7 +444,7 @@ the DCO check on pull requests:
 | Minimum Supported Rust Version | `cargo check --all-features` with Rust 1.95.0 |
 | Package | `cargo package --locked`, which needs every dependency on crates.io |
 | Lattice | the lattice flow at `k = 1` with real Jali proofs, in release, in both lattice builds, and the check that each build proves and verifies in its own mode only |
-| Constant time (UOV), Constant time (lattice), Constant time (curve, arm64) | `tests/ct_valgrind.rs` under Valgrind's Memcheck with every secret undefined: on x86-64 the pairing-based multiplications by secrets and a pairing of secret points (variants `curve` and `pairing`) with the four UOV variants, and the lattice backend with the features `ctgrind` of Jali and `ntru-trapdoor` (about 25 minutes), and on AArch64 the variants `curve` and `pairing`. Memcheck must report nothing but the two branches of `bls12_381_plus` that `tests/ct_valgrind.supp` suppresses. |
+| Constant time (UOV), Constant time (lattice), Constant time (curve, arm64) | `tests/ct_valgrind.rs` under Valgrind's Memcheck with every secret undefined: on x86-64 the pairing-based multiplications by secrets and a pairing of secret points (variants `curve` and `pairing`) with the four UOV variants, and the lattice backend with the features `ctgrind` of Jali and `ntru-trapdoor` (about 8 minutes on an AMD EPYC), and on AArch64 the variants `curve` and `pairing`. Memcheck must report nothing but the two branches of `bls12_381_plus` that `tests/ct_valgrind.supp` suppresses. |
 
 The other heavy lattice tests are not part of CI, and neither is `demo/`, which pulls in the
 VTA SDK: run `cargo test -p pcs-vetting-prototype` before changing it. Run the same commands
@@ -468,7 +474,7 @@ shows their LaTeX source. The guides are in [`docs/`](./docs/README.md).
   the library's multi-scalar multiplication, before) ([constant-time
   notes](./docs/constant-time.md)). A screening is evidence, not a
   guarantee. With the feature `constant-time`, on by default, the lattice
-  instantiation's computations on secrets in Jali 0.4.1 and `ntru-trapdoor` 0.2.1 run in constant
+  instantiation's computations on secrets in Jali 0.5.0 and `ntru-trapdoor` 0.2.2 run in constant
   time as far as checked, the crate's own lattice code reduces and compares secrets with masks
   and sets Arm's DIT, and Valgrind's Memcheck finds no branch and no memory address that depends
   on a secret in the lattice and UOV protocols and in the pairing-based multiplications by
@@ -515,23 +521,25 @@ shows their LaTeX source. The guides are in [`docs/`](./docs/README.md).
   requests and the volatile writes that wipe memory, Jali and `ntru-trapdoor` for their vector
   kernels (feature `simd`, chosen at run time, with the outputs of the portable code, and
   `JALI_SCALAR` keeps Jali's scalar code), and quadric-uov and voleith for vector instructions:
-  NEON on AArch64 (`TBL` for GF(2⁸), `PMULL` for GF(2¹²⁸)), and SSSE3 and PCLMULQDQ on x86-64
-  (`PSHUFB` and `PCLMULQDQ`, detected at run time), with portable code elsewhere, tested to give
-  the same outputs, and under AddressSanitizer on AArch64.
+  on AArch64 NEON (`TBL` for GF(2⁸), `PMULL` for GF(2¹²⁸)) and the AES instructions, and on
+  x86-64, chosen at run time, SSSE3, AVX2 or AVX-512 with GFNI for GF(2⁸), PCLMULQDQ or
+  VPCLMULQDQ for GF(2¹²⁸), and AES-NI or VAES. Portable code runs elsewhere. All are tested to
+  give the same outputs, and under AddressSanitizer on AArch64 and on an x86-64 AMD EPYC (AVX2,
+  VPCLMULQDQ and VAES).
 - **The lattice instantiation**: the helper's RNG must be the operating system's CSPRNG (the
   trapdoor is a function of it). A helper key answers at most `Q_max = 2^48` issuances and counts
   them in its encoding: run one live instance per key and store it before issuing
   (`Helper::to_bytes_reserving`). See
   [Operating a helper](./docs/operating-a-helper.md#the-lattice-instantiation-feature-lattice)
   and [Design notes](./docs/design-notes.md#the-lattice-instantiation-feature-lattice).
-- **The UOV instantiation**: UOV's unforgeability is proved only for the variant salt-UOV, not for the
-  recommended variant implemented here. Its code has no secret-dependent branch or memory address
-  but the retry of signing, in the source and as compiled for AArch64 and x86-64, where Valgrind's
-  Memcheck confirms it with the secrets undefined (in CI). It compares its secrets in constant
-  time, wipes them with the stack below them, sets Arm's DIT while it computes on them, and passes
-  the timing screening. See
-  [Operating a helper](./docs/operating-a-helper.md#the-uov-instantiation-feature-uov) and
-  [Design notes](./docs/design-notes.md#the-uov-instantiation-feature-uov).
+- **The UOV instantiation**: UOV's unforgeability is proved only for the variant salt-UOV, not
+  for the recommended variant implemented here. With the feature `constant-time` (on by
+  default), Valgrind's Memcheck finds no branch and no memory address in its code that depends on
+  a secret but the retry of signing (x86-64, in CI), it compares its secrets in constant time,
+  sets Arm's DIT while it computes on them, and passes the timing screening. With `zeroize` (on
+  by default) it wipes them with the stack below them. See [Operating a
+  helper](./docs/operating-a-helper.md#the-uov-instantiation-feature-uov) and [Design
+  notes](./docs/design-notes.md#the-uov-instantiation-feature-uov).
 
 ## Additional resources
 

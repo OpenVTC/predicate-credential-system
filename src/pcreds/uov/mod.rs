@@ -11,7 +11,7 @@
 //! | the box "`Σ-UOV` credential base" | [`base::SigmaUov`] |
 //! | `Tag_Hash`, `H_tag` | [`crate::kiprf::hash::TagHash`] |
 //! | `R_Tag`, `R_att`, `R_iss`, `R_Possess` | `voleith` statements (`relations`) |
-//! | "VOLE-in-the-head" proofs | `voleith` with a [`UovVariant`]: the VOLE parameters of FAEST-128s ([`Small`]) or FAEST-128f ([`Fast`]) with SHAKE256 constraints of degree 16, or of degree 2 ([`SmallDegree2`], [`FastDegree2`]) |
+//! | "VOLE-in-the-head" proofs | `voleith` with a [`UovVariant`]: the VOLE parameters of FAEST-128s ([`Small`]) or FAEST-128f ([`Fast`]), those of version 2 of FAEST, with SHAKE256 constraints of degree 16, or of degree 2 ([`SmallDegree2`], [`FastDegree2`]) |
 //!
 //! # The objects (uov-Ip, [`Small`])
 //!
@@ -60,19 +60,22 @@
 //!   verifier and decoder checks before any work on it.
 //! * **Fresh randomness**: every proof draws 32 bytes for `voleith`, every `BlindIssue` its salt,
 //!   `KeyGen` its seed, `PrepareIssue` its `ρ`.
-//! * **Side channels.** Neither crate has a branch or a memory address that depends on a secret,
-//!   but the retry of signing on a singular system and the prover's refusal of an invalid witness,
-//!   in the source and in the compiled code of AArch64 and x86-64: GF(2⁸) products use NEON `TBL`
-//!   or no tables, GF(2¹²⁸) products PMULL or integer multiplications, and Keccak has no tables.
-//!   Secrets compare in constant time and are wiped on drop, temporaries and the stack below
-//!   signing and proving included, and the computations on them run with Arm's DIT set where the
-//!   processor has it (side-channel-toolkit's `dit`). `tests/ct_valgrind.rs` checks the protocol under Valgrind's
-//!   Memcheck with every secret undefined.
-//!   `benches/dudect.rs` finds no dependence on the secrets on AArch64. The places where secrets
-//!   drive arithmetic are listed in `docs/constant-time.md`.
+//! * **Side channels.** With the feature `constant-time` (on by default), as far as checked,
+//!   neither crate has a branch or a memory address that depends on a secret, but the retry of
+//!   signing on a singular system and the prover's refusal of an invalid witness: GF(2⁸) products
+//!   use lookups in registers, GFNI's instructions or no tables, GF(2¹²⁸) products PMULL,
+//!   PCLMULQDQ or integer multiplications, Keccak has no tables, secrets compare in constant time,
+//!   and the computations on them run with Arm's DIT set where the processor has it
+//!   (side-channel-toolkit's `dit`). `tests/ct_valgrind.rs` checks the protocol under Valgrind's
+//!   Memcheck with every secret undefined, and `benches/dudect.rs` finds no dependence on the
+//!   secrets on AArch64. Without the feature, nothing is claimed about the running time.
+//! * **Wiping.** With the feature `zeroize` (on by default), secrets are wiped on drop,
+//!   temporaries and the stack below signing and proving included. The places where secrets drive
+//!   arithmetic are listed in `docs/constant-time.md`.
 
 pub mod base;
 pub(crate) mod relations;
+mod rng;
 
 use core::{fmt, marker::PhantomData};
 
@@ -82,7 +85,7 @@ use ark_serialize::{
 };
 use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
-use voleith::{Profile, Shape, gadgets::keccak::Layout};
+use voleith::{L128, Profile, Shape, gadgets::keccak::Layout};
 
 use self::{
     base::{
@@ -90,6 +93,7 @@ use self::{
         UovVerificationKey,
     },
     relations::{Offsets, Relation, WitnessInput, witness},
+    rng::Bridge,
 };
 use super::{
     Protocol,
@@ -109,30 +113,32 @@ use crate::{
 pub trait UovVariant:
     Clone + Copy + fmt::Debug + Default + PartialEq + Eq + Send + Sync + 'static
 {
-    /// The VOLE parameters.
-    const PROFILE: Profile;
+    /// The VOLE parameters, at the security level `λ = 128`.
+    const PROFILE: Profile<L128>;
     /// The committed states of the SHAKE256 evaluations.
     const LAYOUT: Layout;
     /// The name of the variant.
     const NAME: &'static str;
 }
 
-/// The small profile: the VOLE parameters of FAEST-128s, SHAKE256 constraints of degree 16.
+/// The small profile: the VOLE parameters of FAEST-128s (version 2 of FAEST), SHAKE256 constraints
+/// of degree 16.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Small;
 
 impl UovVariant for Small {
-    const PROFILE: Profile = Profile::SMALL;
+    const PROFILE: Profile<L128> = Profile::SMALL_V2;
     const LAYOUT: Layout = Layout::DEGREE_16;
     const NAME: &'static str = "faest-v2-128s/deg16";
 }
 
-/// The fast profile: the VOLE parameters of FAEST-128f, SHAKE256 constraints of degree 16.
+/// The fast profile: the VOLE parameters of FAEST-128f (version 2 of FAEST), SHAKE256 constraints
+/// of degree 16.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fast;
 
 impl UovVariant for Fast {
-    const PROFILE: Profile = Profile::FAST;
+    const PROFILE: Profile<L128> = Profile::FAST_V2;
     const LAYOUT: Layout = Layout::DEGREE_16;
     const NAME: &'static str = "faest-v2-128f/deg16";
 }
@@ -144,7 +150,7 @@ impl UovVariant for Fast {
 pub struct SmallDegree2;
 
 impl UovVariant for SmallDegree2 {
-    const PROFILE: Profile = Profile::SMALL;
+    const PROFILE: Profile<L128> = Profile::SMALL_V2;
     const LAYOUT: Layout = Layout::DEGREE_2;
     const NAME: &'static str = "faest-v2-128s/deg2";
 }
@@ -154,7 +160,7 @@ impl UovVariant for SmallDegree2 {
 pub struct FastDegree2;
 
 impl UovVariant for FastDegree2 {
-    const PROFILE: Profile = Profile::FAST;
+    const PROFILE: Profile<L128> = Profile::FAST_V2;
     const LAYOUT: Layout = Layout::DEGREE_2;
     const NAME: &'static str = "faest-v2-128f/deg2";
 }
@@ -470,7 +476,7 @@ impl<V: UovVariant> UovBackend<V> {
         rng: &mut R,
     ) -> Result<UovProof, Error> {
         let w = witness(relation.kind, &relation.layout, input);
-        match voleith::prove(&V::PROFILE, relation, &w, ctx, rng) {
+        match voleith::prove(&V::PROFILE, relation, &w, ctx, &mut Bridge(rng)) {
             Ok(bytes) => Ok(UovProof(bytes)),
             Err(voleith::Error::WitnessDoesNotSatisfy(_)) => {
                 Err(Error::WitnessDoesNotSatisfyRelation)

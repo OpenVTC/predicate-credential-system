@@ -11,6 +11,8 @@
 //!   identifier proof under another sub-session or contact, too few distinct attesters (`Fail`),
 //!   a repeated attester counted once, `issued` for an identifier issued before, and garbage of
 //!   every length fed to the decoders.
+//! * `a_seeded_run_is_pinned`: the bytes of a run from a fixed seed, in the four variants, so that
+//!   an update of quadric-uov or voleith cannot change a proof unnoticed.
 //!
 //! Proofs take milliseconds in release builds:
 //!
@@ -25,10 +27,11 @@ use predicate_credential_system::{
     pcreds::{
         Attestation, AttestationRequest, Backend, Credential, CredentialRequest, Decision,
         MembershipProof, Policy, ProofKind, Protocol, Reply, User,
-        uov::{Fast, FastDegree2, Small, UovBackend, UovVariant},
+        uov::{Fast, FastDegree2, Small, SmallDegree2, UovBackend, UovVariant},
     },
 };
 use rand::{SeedableRng, rngs::StdRng};
+use sha2::{Digest, Sha256};
 
 /// A member: a user and its credential.
 type Member<V> = (User<UovBackend<V>>, Credential<UovBackend<V>>);
@@ -239,6 +242,71 @@ fn flow_at_k5_fast_degree2() {
         "uov fast, degree 2: |att| = {}, |π| at k = 5 = {}, |cred| = {}, membership proof = {}, id = {}",
         s.attestation, s.pi_k5, s.credential, s.membership, s.identifier
     );
+}
+
+/// SHA-256 over the objects of a run from a fixed seed, each after its length: the helper's key
+/// and a root member's credential, then a newcomer's attestation request, attestation and
+/// credential request, and the member's membership proof, as they go over the wire.
+fn digest_of_a_run<V: UovVariant>() -> String {
+    let mut d = Deployment::<V>::new(b"uov/pinned", 1, 1, 0x756f_0009);
+    let mut hash = Sha256::new();
+    let mut absorb = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    absorb(&d.helper.to_bytes().unwrap());
+    absorb(&d.members[0].1.to_bytes().unwrap());
+    let newcomer = d.pcreds.register(&d.hvk, &mut d.rng).unwrap();
+    let request = d
+        .pcreds
+        .request_attestation(&d.hvk, &newcomer, b"ssid", b"contact", &mut d.rng)
+        .unwrap();
+    absorb(&request.to_compact_bytes().unwrap());
+    let attestation = d.attest(0, &newcomer);
+    absorb(&attestation.to_compact_bytes().unwrap());
+    let (message, _) = d
+        .pcreds
+        .request_credential(&d.hvk, &newcomer, vec![attestation], b"req", &mut d.rng)
+        .unwrap();
+    absorb(&message.to_compact_bytes().unwrap());
+    let (member, cred) = &d.members[0];
+    let proof = d
+        .pcreds
+        .prove(&d.hvk, member, cred, b"message", &mut d.rng)
+        .unwrap();
+    absorb(&proof.to_compact_bytes().unwrap());
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The keys, signatures and proofs of a seeded run are those of version 0.2.0. An update of
+/// quadric-uov or voleith that changes them fails here even where every length stays the same, as
+/// it does between FAEST-128s in versions 2 and 3 of FAEST (voleith's `SMALL_V2` and `SMALL`).
+#[test]
+fn a_seeded_run_is_pinned() {
+    for (name, digest, pinned) in [
+        (
+            "small",
+            digest_of_a_run::<Small>(),
+            "5990df497114b008647fda1f6c68ac7ef303d3eaaabd2d7db1d4dbf3fd96b6d3",
+        ),
+        (
+            "fast",
+            digest_of_a_run::<Fast>(),
+            "b3663e66ed050745539990e9b26d2b234a45edbe22dc8de718d871bd108d77aa",
+        ),
+        (
+            "small, degree 2",
+            digest_of_a_run::<SmallDegree2>(),
+            "682aa8f34c58d0bcd673ba898f683edf6c44580d32908cc74070f0896e130f00",
+        ),
+        (
+            "fast, degree 2",
+            digest_of_a_run::<FastDegree2>(),
+            "85b4fb5c6df31b120c66b8fb5981547cd6026c0f68145b3d034606bffafdb457",
+        ),
+    ] {
+        assert_eq!(digest, pinned, "{name}");
+    }
 }
 
 #[test]
