@@ -164,12 +164,13 @@ jobs:
   # The constant-time check of the UOV instantiation: with the features `constant-time` and
   # `ctgrind` the secrets are undefined to Valgrind's Memcheck, which then reports every branch
   # and every memory address that depends on them in the x86-64 release binary as built here
-  # (with the SSSE3 and PCLMULQDQ paths where the runner has them, as every current one does),
-  # but for the decisions that the code reveals on purpose and marks public. The protocol runs
-  # with each of the four variants, and refuses three invalid inputs (tests/ct_valgrind.rs). The
-  # variants `curve` and `pairing` check the pairing-based multiplications by secrets (the regular
-  # Straus method) and a pairing of secret points, with two benign branches of bls12_381_plus
-  # suppressed (tests/ct_valgrind.supp).
+  # (with the AVX2, PCLMULQDQ and AES-NI paths where the runner has them, as every current one
+  # does, and never those of AVX-512, GFNI, VPCLMULQDQ and VAES, which Valgrind does not offer:
+  # the test prints which run), but for the decisions that the code reveals on purpose and marks
+  # public. The protocol runs with each of the four variants, and refuses three invalid inputs
+  # (tests/ct_valgrind.rs). The variants `curve` and `pairing` check the pairing-based
+  # multiplications by secrets (the regular Straus method) and a pairing of secret points, with
+  # two benign branches of bls12_381_plus suppressed (tests/ct_valgrind.supp).
   ct-valgrind:
     name: Constant time (UOV)
     runs-on: ubuntu-latest
@@ -221,7 +222,7 @@ jobs:
   # The same check of the lattice instantiation (the variant `lattice`): with the features
   # `ctgrind` of Jali and `ntru-trapdoor`, which mark public what their protocols reveal by
   # design, it reports nothing, the helper's key generation with the constant-time NTRUSolve
-  # included. About 25 minutes under Valgrind on an AMD EPYC.
+  # included. About 8 minutes under Valgrind on an AMD EPYC, with Jali's AVX2 kernels.
   ct-valgrind-lattice:
     name: Constant time (lattice)
     runs-on: ubuntu-latest

@@ -1291,7 +1291,7 @@ fn field_screen<I>(
 /// ([`field_screen`]): the scalar product, the inverse of a pivot, the vector products of the
 /// portable path (that of targets with neither NEON nor SSSE3, and of products shorter than 16
 /// bytes), the scaling of a row, which every target runs, and the vector product of this target
-/// (NEON on AArch64, SSSE3 on x86-64).
+/// (NEON on AArch64, on x86-64 the widest it has from SSSE3 on).
 #[cfg(feature = "uov")]
 fn uov_field() {
     use uov::field::{MulTable, inv, madd, mul, portable, scale};

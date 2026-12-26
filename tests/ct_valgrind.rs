@@ -28,8 +28,8 @@
 //! `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing.
 //!
 //! With the feature `lattice`, the variant `lattice` (named in `CT_VALGRIND_VARIANTS`) runs the
-//! same protocol with the lattice backend. With the features `ctgrind` of Jali 0.4.1 and
-//! ntru-trapdoor 0.2.1, which the feature `ctgrind` selects and which mark public what their
+//! same protocol with the lattice backend. With the features `ctgrind` of Jali 0.5.0 and
+//! ntru-trapdoor 0.2.2, which the feature `ctgrind` selects and which mark public what their
 //! protocols reveal by design, and the marks of this crate (the requests, the tags, the verdicts
 //! of the checks), it reports nothing, key generation with ntru-trapdoor's constant-time
 //! NTRUSolve included, and CI runs it (`docs/constant-time.md`).
@@ -104,11 +104,15 @@ fn main() {
             "not under Valgrind, or built without the feature `ctgrind`: nothing is checked"
         }
     );
-    #[cfg(target_arch = "x86_64")]
+    // the code that runs, which the check covers: Valgrind hides the instructions that it does
+    // not know (AVX-512, GFNI, VAES), so that the crates choose others under it
+    let backends = voleith::backends();
     eprintln!(
-        "ct_valgrind: x86-64 with SSSE3 {} and PCLMULQDQ {} (the vector paths, else the portable ones)",
-        std::arch::is_x86_feature_detected!("ssse3"),
-        std::arch::is_x86_feature_detected!("pclmulqdq"),
+        "ct_valgrind: GF(2^8) by {}, GF(2^128) by {}, Keccak by {}, AES by {}",
+        uov::Backend::selected(),
+        backends.products,
+        backends.keccak,
+        backends.aes,
     );
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6374_7667));
 

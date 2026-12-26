@@ -266,6 +266,26 @@ the same way and reveal nothing. `tests/ct_valgrind.supp` suppresses these two f
 nothing else, and with it the pairing reports nothing. CI runs both variants on x86-64 (job
 `ct-valgrind`) and on AArch64 (job `ct-valgrind-arm64`).
 
+## The screening after 0.2.0
+
+The same screening ran again on 2026-12-26 with the releases that the crate pins after 0.2.0
+(quadric-uov 0.3.0, voleith 0.5.0, Jali 0.5.0, `ntru-trapdoor` 0.2.2), all 87 targets three
+times (rustc 1.101.0, `cargo bench --bench dudect --features lattice`, scale 1), pinned to one
+core of an AMD EPYC Milan that other jobs left free on a host at a load of 250. The 26 targets
+of the curve and the pairing-based protocols gave at most |t| = 3.0, the 40 of the arithmetic of
+GF(2⁸) 3.2. `BlindIssue` with one fixed key against a pool was flagged in every run, |t| from
+10.7 to 15.3 for `Σ-vSIS` and from 39.5 to 57.9 for `Σ-UOV`, as it was with the releases of
+0.2.0 in three runs beside them (12.6 to 13.7 and 19.5 to 35.2). With 16 copies of the key it
+gave at most 2.5 and with the same key in both classes 3.0, so this is the cache effect of the
+section "Method". It shows on the EPYC since signing has vector code there (35 µs now and 87 µs
+in 0.2.0) and did not with the portable code (0.48 ms, above). The holder's check of `Σ-UOV`
+with one fixed credential against a pool was flagged in one run (6.4, 2.3 and 1.4, and 4.0, 4.3
+and 3.4 with the releases of 0.2.0), and with 64 copies or by value in none (at most 2.1). That
+design has flagged before, at a larger scale ("What the move cost, and what is left"). Every
+other target of the two protocols stayed at or below 3.7. The screening found nothing new on
+this machine. For AArch64, the research crate (etairi/predicate-credential-system) ran its
+screening with the same releases on the M4, with no new flag.
+
 ## The features `constant-time` and `zeroize`
 
 With `constant-time` the computations on secrets run in constant time, as far as the checks of
@@ -283,9 +303,9 @@ side-channel-toolkit), and the crates depend on each other, on side-channel-tool
 `shake` without their default features, so that `--no-default-features` turns both off
 throughout and `--features constant-time` turns the measures on throughout. CI lints and tests
 the UOV instantiation with `constant-time` on and with both off. The releases of Jali and
-`ntru-trapdoor` that the PCS pins (0.4.1 and 0.2.1) have both features too, and the PCS forwards
+`ntru-trapdoor` that the PCS pins (0.5.0 and 0.2.2) have both features too, and the PCS forwards
 each (`jali?/constant-time`, `ntru-trapdoor?/constant-time`, and the same for `zeroize` and for
-`ctgrind`), with their default features off and Jali's `simd` on.
+`ctgrind`), with their default features off, Jali's `lnp` on and `simd` forwarded to both.
 
 In the pairing-based code, `constant-time` selects the crate's regular Straus method for the
 products and sums with secret scalars (`PrimeGroup::mul_ct` and `PrimeGroup::multi_scalar_mul`)
@@ -316,8 +336,9 @@ provers' witnesses and states) and of the temporaries of their operations (`wipe
 the UOV instantiation, the drops of the UOV secret key, of `usk`,
 `ρ`, the pre-credential and the credential, of the buffers of side-channel-toolkit's `wipe` (`Scratch`, and
 `Secret`, which wraps the temporaries), of the secrets of a proof, the decommitments and the
-prover's hashers and pool, the overwriting of the stack after key generation, the expansion of a
-seed, signing and proving, and the SHAKE sponges. Without it they stay in memory until the memory
+prover's hashers and pool, of the buffers that `voleith` keeps for the next proof, the overwriting
+of the stack after key generation, the expansion of a seed, signing and proving, and the SHAKE
+sponges. Without it they stay in memory until the memory
 is reused. Explicit calls of `zeroize`, the functions of `wipe` and the `Zeroizing` buffers
 that the API returns (the encodings of secrets) wipe either way, so that no type and no signature
 depends on the feature, only the marker trait `ZeroizeOnDrop`, which the secret types implement
@@ -360,6 +381,14 @@ no branch on a secret but the singular result, in `solve` only the run-time chec
 not overlap, and on Linux AArch64 the feature bits and the state of DIT in its guard. The vector
 paths of x86-64 (SSSE3 and PCLMULQDQ), added later, were not read this way: Memcheck covers them
 (below).
+
+The code read is that of quadric-uov and voleith 0.1.0. The releases that the PCS pins after 0.2.0
+(0.3.0 and 0.5.0) have more vector paths, AVX2, AVX-512 with GFNI, VPCLMULQDQ and the AES
+instructions, and were not read again here. The checks of their own repositories cover them:
+quadric-uov audits which instructions its operations apply to secrets, in thirty builds for x86
+and six for AArch64 (its README, "Side channels"), and voleith reads the machine code of its
+kernels with an assembly checker (its `docs/side-channels.md`). Memcheck ran on the binary of this
+crate with these releases (below).
 
 ## The UOV instantiation under Valgrind
 
@@ -409,6 +438,16 @@ no error again, in 5.7 minutes, and the control of a branch on bit 7 of the scal
 `gf256::madd` reported 3,327 errors from 4 places, all at that line. CI runs the check on every
 change (the job `ct-valgrind`).
 
+The releases that the PCS pins after 0.2.0 (quadric-uov 0.3.0, voleith 0.5.0) were checked in the
+same way on 2026-12-26 (the same server, Valgrind 3.22.0, rustc 1.101.0), each variant in a
+process of its own: no error, in 17 s for `Fast`, 42 s for `FastDegree2`, 69 s for `Small` and
+256 s for `SmallDegree2`, nor in `curve` and `pairing` (with the two suppressions above). The test
+now prints which code runs: AVX2 for GF(2⁸) and Keccak, PCLMULQDQ for GF(2¹²⁸) and AES-NI. Outside
+Valgrind the same processor runs voleith's VPCLMULQDQ and VAES paths instead, which Valgrind
+3.22.0 does not offer, as it does not AVX-512 and GFNI. This check says nothing about those paths,
+here or in CI. As a control, the research crate (etairi/predicate-credential-system) with the same
+releases and a branch on a bit of the key put into `h_tag` was reported at that line.
+
 What Memcheck does not see: the time of an instruction whose latency depends on its operands
 (the reason for DIT on Arm, and the next section), what the hooks mark public, which must be what
 the protocol reveals, and the paths that the test does not run, among them the refusals that
@@ -433,13 +472,16 @@ formatting of `Duration`. The prover and the gadgets have none, as their divisio
 compile to shifts. Of the vector instructions, `TBL` and `PMULL` on AArch64 are on DIT's list.
 On x86-64 the code sets no such mode, and relies on `PSHUFB` and `PCLMULQDQ` taking a time
 independent of their data, as the vector-permute AES of Hamburg (CHES 2009) and the GHASH of
-OpenSSL and BoringSSL do.
+OpenSSL and BoringSSL do. After 0.2.0 it relies on the same of their wider forms and of the
+instructions of AES-NI, VAES and GFNI. Intel describes such timing as independent of the data on
+its processors from Ice Lake on only with DOIT mode enabled, which privileged software sets
+(quadric-uov's README, "Side channels").
 
 ## The lattice instantiation
 
 Most of the lattice instantiation's secret computations happen in Jali's prover and in
-`ntru-trapdoor`'s `SampPre`. With the releases that the PCS pins, Jali 0.4.1 and `ntru-trapdoor`
-0.2.1, and the feature `constant-time` (on by default here), both run in constant time as far as
+`ntru-trapdoor`'s `SampPre`. With the releases that the PCS pins, Jali 0.5.0 and `ntru-trapdoor`
+0.2.2, and the feature `constant-time` (on by default here), both run in constant time as far as
 checked, as their documentation states (each crate's docs/security.md): the samplers, the
 rejection tests, the products with secret polynomials, the arithmetic, the witness mapping, and
 the helper's key generation and the expansion of its key. Before them, the witness mapping of
@@ -448,7 +490,12 @@ lattice instantiation under Valgrind"), the conditional subtractions of its scal
 on the coefficients of secret polynomials in builds for the generic AArch64 target, found by
 Memcheck in Jali's CI on 2026-12-01 (Jali's `docs/security.md`), and `ntru-trapdoor` 0.2.0
 generated keys with NTRUSolve on big integers and expanded them with division and square root
-in `f64`, in variable time. What the crate's own code does, since 2026-11-27:
+in `f64`, in variable time. Jali 0.4.2 fixed one more place, which the statements of this crate do
+not reach: a prover chose between sums of 64 and of 128 bits by the largest value of the witness,
+which could tell one bit of it where the approximate bound exceeds 2⁶³ divided by the number of
+columns of the projection. The bounds of the parameter sets here are below 2³³.
+
+What the crate's own code does, since 2026-11-27:
 
 - **The holder's `Verify`** reduces the two halves of the preimage modulo $`q`$ by a Barrett
   reduction with masks before its products (`residues` in `src/pcreds/lattice/base.rs`), where
@@ -515,12 +562,12 @@ per class, so they would miss a small leak.
 
 `tests/ct_valgrind.rs` runs the protocol with the lattice backend when `CT_VALGRIND_VARIANTS`
 names `lattice` (the feature `lattice`), and CI runs it (job `ct-valgrind-lattice`). With the
-features `ctgrind` of Jali 0.4.1 and `ntru-trapdoor` 0.2.1, which the feature `ctgrind` of the
-PCS selects, it reports nothing (the third run below). Jali 0.4.0 and `ntru-trapdoor` 0.2.0
-marked nothing public, so Memcheck also reported every use of a value that the protocol
-publishes but derives from secrets: the transcript and its challenges, the commitments and the
-statements built from them, the encoding of a proof, the prover's own check of its proof, and
-the helper's own copy of its public key. The reports had to be read.
+features `ctgrind` of Jali and `ntru-trapdoor`, which they have since 0.4.1 and 0.2.1 and which the
+feature `ctgrind` of the PCS selects, it reports nothing (the third and the fourth run below).
+Jali 0.4.0 and `ntru-trapdoor` 0.2.0 marked nothing public, so Memcheck also reported every use of
+a value that the protocol publishes but derives from secrets: the transcript and its challenges,
+the commitments and the statements built from them, the encoding of a proof, the prover's own check
+of its proof, and the helper's own copy of its public key. The reports had to be read.
 Two runs on the EPYC Milan (Valgrind 3.22.0, rustc 1.100.0, line tables), 2026-11-28, with the
 local trees of Jali 0.4.0 and `ntru-trapdoor` 0.2.0, the newcomer keeping its pre-credential
 secret:
@@ -565,9 +612,15 @@ secret:
   coefficients of `RqPoly::from_coeffs` in `ntru-trapdoor`, the norms in `map_witness`), and
   shortcuts that every valid input takes (Jali's reduction below the modulus, whether a factor
   of `mul_ternary` is ternary, which its time reveals by design).
+- **The fourth run** (2026-12-26, rustc 1.101.0, Valgrind 3.22.0), with Jali 0.5.0 and
+  `ntru-trapdoor` 0.2.2, reported no error, in 8 minutes. Jali's AVX2 kernels, which it has since
+  0.4.2, ran there. Its AVX-512 kernels did not, as Valgrind does not offer them. Two controls in
+  the research crate, with the same releases, were reported at their lines: a branch on the
+  operands put into Jali's product kernel (`mac`), on the witness of `π_iss`, and a branch on a
+  coefficient of `usk` put into `Tag_LWR`.
 
-The UOV variants `small` and `fast` with the newcomer's pre-credential kept secret reported no
-error.
+In the runs of 2026-11-28, the UOV variants `small` and `fast` with the newcomer's pre-credential
+kept secret reported no error.
 
 What the audit of 2026-11-28 left, and what became of it on 2026-11-30:
 - **`ntru-trapdoor`'s key generation and key expansion**: in constant time with the feature
@@ -640,11 +693,11 @@ well. arkworks makes no constant-time claim.
 | every proof's prover | `src/sigma/protocol.rs`, `commit`, and `relation.rs`, `eval_equation` and `gt_value` | the masks, and the witness in the prover's check of it | a multi-scalar multiplication per equation, and for `Σ-PS` a pairing of `mask·σ'_1` | as for `Tag_DDH` |
 | `Tag_LWR` | `src/kiprf/lwr.rs` | `usk` | products and rounding in `R_q` | as for `Tag_DDH` |
 | Jali's prover | `jali` | witness and masks | not screened (seconds per proof, rejection sampling by design) | as for `Tag_DDH` |
-| `Σ-UOV` `BlindIssue` (feature `uov`) | `src/pcreds/uov/base.rs`, `SigmaUov::blind_issue`, then `uov::SecretKey::sign` | the UOV secret key (`O`, `S`, the seed) and the vinegar vectors | SHAKE256, products in GF(2⁸) (NEON `TBL` lookups in registers on AArch64 for sixteen bytes or more, otherwise without tables, with masks behind an optimization barrier), Gaussian elimination without secret branches, a retry exactly when a system is singular | any requester |
+| `Σ-UOV` `BlindIssue` (feature `uov`) | `src/pcreds/uov/base.rs`, `SigmaUov::blind_issue`, then `uov::SecretKey::sign` | the UOV secret key (`O`, `S`, the seed) and the vinegar vectors | SHAKE256, products in GF(2⁸) (on vectors, lookups in registers, NEON's `TBL` or x86-64's `PSHUFB`, or GFNI's instructions, otherwise without tables, with masks behind an optimization barrier), Gaussian elimination without secret branches, a retry exactly when a system is singular | any requester |
 | `Σ-UOV` key generation and the decoding of its signing key | `SigmaUov::keygen`, `UovSigningKey` decoding (`uov::SecretKey::from_seed`) | the seed, `O` | as above | local |
 | `Tag_Hash`, `H_com` | `src/kiprf/hash.rs`, `h_tag`, and `src/pcreds/uov/base.rs`, `h_com` | `usk`, `ρ` | SHAKE256 (Keccak, without tables) | as for `Tag_DDH` |
-| `Verify` and `Unblind` of `Σ-UOV` | `SigmaUov::verify`, `SigmaUov::unblind` | `usk`, `ρ`, the credential | SHAKE256 and the public map at the credential (`TBL` on AArch64, products without tables elsewhere), compared with the target in constant time | local |
-| the UOV backend's provers | `voleith::proof::prove`, `voleith::cs::ProverEval` | the witness | the check of the witness (every constraint, the first violated one found without a branch), Keccak for the committed states, the masked witness (XOR), products in GF(2¹²⁸) (PMULL on AArch64, a portable carry-less multiplication elsewhere), and the values of the witness bits, built without branches | as for `Tag_DDH` |
+| `Verify` and `Unblind` of `Σ-UOV` | `SigmaUov::verify`, `SigmaUov::unblind` | `usk`, `ρ`, the credential | SHAKE256 and the public map at the credential (the same products), compared with the target in constant time | local |
+| the UOV backend's provers | `voleith::proof::prove`, `voleith::cs::ProverEval` | the witness | the check of the witness (every constraint, the first violated one found without a branch), Keccak for the committed states, the masked witness (XOR), products in GF(2¹²⁸) (PMULL on AArch64, PCLMULQDQ on x86-64, a portable carry-less multiplication elsewhere), and the values of the witness bits, built without branches | as for `Tag_DDH` |
 
 On AArch64 processors with FEAT_DIT, the operations of the UOV rows run with DIT set
 (side-channel-toolkit's `dit`).
@@ -808,14 +861,24 @@ sample of `ScalarField::uniform`).
   changes with Jali's version. The hooks of the Valgrind check are side-channel-toolkit's, on
   mutable references, behind the feature `ctgrind` instead of `--cfg ct_valgrind`, and the check
   with them reports no error ("The UOV instantiation under Valgrind").
-- **Platforms.** The screening ran on one machine, compiler and build, and for the UOV
-  instantiation on a second, an x86-64 AMD EPYC Milan, which also ran the check under Valgrind.
+- **After 0.2.0** the dependencies move to Jali 0.5.0, `ntru-trapdoor` 0.2.2, quadric-uov 0.3.0,
+  voleith 0.5.0 and side-channel-toolkit 0.2.7. A seeded run gives the keys, credentials and
+  proofs of 0.2.0 in every instantiation, but the digest of the lattice `pp` changes with Jali's
+  version, and what depends on it. With the feature `constant-time`, Jali fixed in 0.4.2 a choice
+  of its prover that could tell one bit of the witness, for statements whose approximate bound is
+  far above those of this crate, so no proof of this crate had that leak. With `zeroize`,
+  `ntru-trapdoor` wipes every heap block of its key generation, where copies of the secret key
+  were left before. The new vector code ran under Memcheck as far as Valgrind offers it (above).
+  The timing screening on the AMD EPYC found no new flag (the section "The screening after
+  0.2.0").
+- **Platforms.** The screening ran on two machines, an Apple M4 and an x86-64 AMD EPYC Milan, which
+  also ran the check under Valgrind, each time with one compiler and build.
   The x86-64 paths also ran as x86-64 code under Rosetta 2 on the M4, which tests what they
   compute, not how long they take.
 
 ## Limits of this screening
 
-It is statistical, on one machine, compiler and build (two machines for the UOV instantiation). On
+It is statistical, on two machines, each time with one compiler and build. On
 a loaded machine and at large sample sizes, the noise reaches the threshold by itself (the
 control with the same input in both classes flagged in 3 of 9 runs on the EPYC at scale 8), so
 that a flag there is a question, not a finding, until it repeats on a quiet machine or in a

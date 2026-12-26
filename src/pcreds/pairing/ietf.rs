@@ -131,8 +131,8 @@
 //!   BLS12-381-SHA-256 only.
 //!
 //! The hashing is pinned by the test vectors of RFC 9380 and by fixtures of the three drafts as
-//! vendored by `affinidi-bbs` 0.3.3 (unit tests below); `tests/bbs_ietf_interop.rs` runs the
-//! bridges against `affinidi-bbs` 0.3.3.
+//! vendored by `affinidi-bbs` 0.5.0 (unit tests below); `tests/bbs_ietf_interop.rs` runs the
+//! bridges against `affinidi-bbs` 0.5.0.
 
 use crate::wipe::Secret;
 use ark_serialize::SerializationError;
@@ -290,7 +290,7 @@ fn hash_to_curve_g1(msg: &[u8], dst: &[u8]) -> Result<G1Projective, Error> {
             actual: 0,
         });
     }
-    Ok(G1Projective::hash::<ExpandMsgXmd<sha2::Sha256>>(msg, dst))
+    Ok(G1Projective::hash::<ExpandMsgXmd<Sha256>>(msg, dst))
 }
 
 /// The generator derivation of the drafts with an explicit seed and tags: `v_0 =
@@ -597,7 +597,7 @@ mod tests {
     }
 
     /// The key and header shared by the fixtures of the three drafts (as vendored by
-    /// affinidi-bbs 0.3.3, `tests/vectors/`).
+    /// affinidi-bbs 0.5.0, `tests/vectors/`).
     const FIXTURE_PK: &str = "a820f230f6ae38503b86c70dc50b61c58a77e45c39ab25c0652bbaa8fa136f2851bd4781c9dcde39fc9d\
                               1d52c9e60268061e7d7632171d91aa8d460acee0e96f1e7c4cfb12d3ff9ab5d5dc91c277db75c845d649\
                               ef3c4f63aebc364cd55ded0c";

@@ -72,9 +72,9 @@
 //! * **Fresh coins everywhere.** Every Jali proof gets a fresh 32-byte seed from the caller's
 //!   RNG, every `SampPre` call another one, every `TrapGen` another one; a `RestartLimit` of Jali
 //!   is retried with a new seed.
-//! * **Cost.** An attestation proof takes about 0.6 s to make and 0.24 s to check at one thread
-//!   on an Apple M4, with up to about 0.25 GB of memory (the default, extractable build, Jali
-//!   0.3.4). The extractable build's proofs are about 5.6 times as long as the plain build's, but
+//! * **Cost.** An attestation proof takes about 1.4 s to make and 0.7 s to check at one thread
+//!   on an AMD EPYC with AVX2, with up to about 0.25 GB of memory (the default, extractable build,
+//!   Jali 0.5.0). The extractable build's proofs are about 5.6 times as long as the plain build's, but
 //!   with Jali 0.1.1 a whole protocol run retired only 1.08 times the instructions of the plain
 //!   build (seeds 1 to 3, one thread): its verifications stayed within 6 % of the plain ones,
 //!   and its proofs vary with their restarts (docs/testing-and-benchmarks.md). A helper
@@ -82,8 +82,8 @@
 //!   ([`crate::pcreds::Policy::with_max_attestations`]); with the feature `parallel` the
 //!   attestations of a request are verified in parallel, in batches no wider than the rayon pool
 //!   ([`crate::pcreds::Protocol::evaluate_request`]).
-//! * **Side channels.** With the feature `constant-time`, on by default, Jali 0.4.1 and
-//!   `ntru-trapdoor` 0.2.1 compute on secrets in constant time as far as checked, the helper's
+//! * **Side channels.** With the feature `constant-time`, on by default, Jali 0.5.0 and
+//!   `ntru-trapdoor` 0.2.2 compute on secrets in constant time as far as checked, the helper's
 //!   key generation included, and Valgrind's Memcheck finds no branch and no address that depends
 //!   on a secret in the protocol (`tests/ct_valgrind.rs`, [`crate::lattice`], "Side channels").
 //!
@@ -1129,18 +1129,18 @@ mod tests {
         let (bytes, encoding, pp, identifier, recipient) = if STRAIGHT_LINE {
             (
                 13_319,
-                "e81c9abf3e28c8ed859bab2eea701499c2d32bdb4069f9f97598188cbaa8e4f7",
-                "4555d5ae29f276a5a5be3b219da7822f025948fc1e1a2f0b727d1ed3887f7478",
-                "d2367666260827245afc45590ad8dfc29788610be3b6b1219304ba21fe9526c5",
-                "46a23df01419e8cfc64448eb948829beb6996a558758271153ecc120a636d27e",
+                "bf7453ee82727b2530c0562c92e191cdd901eb9e4b9aafeef9fe0182f4b83e5a",
+                "31043a43318ef5a9306a1e8bd49207d33ed18ebaad613adbdb71373de3a57285",
+                "7eb1d1ccee8ce43e5384b41996f7c6fecfe58980c8d2f0854c90fba2f9850c39",
+                "391396391e14e460bb8ba2769ffa3f65cad10b7088e868cf15bc60c088692cfb",
             )
         } else {
             (
                 13_163,
-                "a6c1436ae3e145a7feb6dc3d4e9f339ed8611a44e31e0fe12808ca38a7fe887f",
-                "16d10f035475d73024b4a98195fdbe34db5910be9ffac0bfe87271977bf8a8cb",
-                "a16b2debe6f746b24d357501c63ee379ee2a3313edd0f9c92bdb86d2985018ed",
-                "bcc3799b8d067cb97118ffc3dc99e0991152c4df9e28dda987d4ab5b34ec6786",
+                "7d534f707481526423d37034fdc752f86b5476e326384b8302b6dae7c4c583d6",
+                "5ac3b33b6d0ac626f4812050601a5580cdd27604475c617482e67f5ece344474",
+                "b987687f6e94d055938ea5a2cedcef50a41faf61d4292a5b444e0d687abeb960",
+                "d6522f95289306e6691e4927c392ec02861eed5f4540dfb4e2a4fd622f50ea6b",
             )
         };
         let pcreds = LatticeProtocol::setup(b"PCS-LATTICE-KAT").unwrap();

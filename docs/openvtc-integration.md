@@ -60,8 +60,8 @@ Two consequences must be decided by the OpenVTC maintainers before any code is w
 
 - **Source.** OpenVTC's `deny.toml` denies git dependencies (`unknown-git = "deny"`) and
   registries other than crates.io. (Verified.) Every dependency of this crate comes from
-  crates.io: side-channel-toolkit 0.1.1, and the optional Jali 0.4.1 and `ntru-trapdoor` 0.2.1
-  (feature `lattice`) and quadric-uov 0.1.0 and voleith 0.1.0 (feature `uov`), so
+  crates.io: side-channel-toolkit 0.2.7, and the optional Jali 0.5.0 and `ntru-trapdoor` 0.2.2
+  (feature `lattice`) and quadric-uov 0.3.0 and voleith 0.5.0 (feature `uov`), so
   `cargo package` accepts the manifest (the CI job `package`). The crate is on crates.io,
   released from this repository by release-plz ([RELEASING.md](../RELEASING.md)), and vendoring
   it as a workspace member remains an alternative.
@@ -73,8 +73,9 @@ Two consequences must be decided by the OpenVTC maintainers before any code is w
   of `openvtc-core`, it brought 13 new packages (the arkworks stack), no duplicate versions, and
   built without warnings. The `serde` feature adds no package, because `serde` and `multibase` are
   already in their graph. The crate now uses `bls12_381_plus` 0.10.1 instead of arkworks' curve
-  crates, while OpenVTC's `affinidi-bbs` 0.3.3 uses `bls12_381_plus` 0.8.18, so both versions
-  would be in their graph. Not yet re-measured.
+  crates, and so does `affinidi-bbs` since 0.5.0 (0.3.3 used 0.8.18), the release in the
+  `Cargo.lock` of `OpenVTC/verifiable-trust-infrastructure` on 2026-12-26, which holds that one
+  version. Not yet re-measured.
 - **Feature gate.** Put the integration behind a non-default cargo feature of `openvtc-core`,
   e.g. `pcreds`, as they do for `openpgp-card`. (Proposed.)
 - **CI.** Their pipeline runs fmt, clippy with `-D warnings`, rustdoc with `-D warnings`,
@@ -263,7 +264,7 @@ Proposed, and subject to the rules of [Operating a helper](./operating-a-helper.
 `bbs-2023` cryptosuite). With `BBSParams::ietf(interface, &hvk, header)` (module
 `pcreds::pairing::ietf`, not part of the paper) the generators are the IETF ones and a credential
 is an IETF BBS signature on `(usk, ρ)`; according to `tests/bbs_ietf_interop.rs`, credentials of
-the blind interfaces cross both ways with `affinidi-bbs` 0.3.3. Presentations do not: an
+the blind interfaces cross both ways with `affinidi-bbs` 0.5.0. Presentations do not: an
 attestation or a membership proof of this crate is not an IETF BBS proof (the possession proof has
 a third clause and its own challenge and layout), and the per-verifier pseudonym is not
 `Tag_DDH`. Under IETF parameters `h_0` depends on the helper's key, while the paper's lemma on
